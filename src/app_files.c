@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
-#include "shelf_light.h"
 #include "shelf_app_api.h"
 #include "shelf_audio.h"
 #include "shelf_gallery.h"
 #include "shelf_image.h"
 #include "shelf_ime.h"
 #include "shelf_otg.h"
+#include "shelf_ui_kit.h"
 #include "shelf_video.h"
 #include "shelf_icon.h"
 
@@ -17,49 +17,58 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
-#define FILE_MAX_ENTRIES 256
-#define FILE_NAME_MAX 192
+#define FILE_MAX_ENTRIES  256
+#define FILE_NAME_MAX     192
+#define FILE_ROW_H        72
+#define FILE_POOL_SLOTS   12
+#define FILE_LIST_Y       192
+#define FILE_LIST_H       (SHELF_HOME_SAFE_Y - FILE_LIST_Y) /* 562 px */
+#define FILE_CRUMB_MAX    12
 
 typedef struct {
-    char name[FILE_NAME_MAX];
-    bool dir;
+    char     name[FILE_NAME_MAX];
+    bool     dir;
     uint64_t size;
+    time_t   mtime;
 } file_entry_t;
 
-static lv_obj_t * g_parent;
-static lv_obj_t * g_title;
-static lv_obj_t * g_path_label;
-static lv_obj_t * g_list;
-static lv_obj_t * g_status;
-static lv_obj_t * g_modal;
-static char g_root[512];
-static char g_dir[512];
-static file_entry_t g_entries[FILE_MAX_ENTRIES];
-static int g_entry_count;
-static char g_modal_path[600];
-static char g_modal_mode; /* 'r' rename, 'd' delete, 'n' new folder */
-static lv_obj_t * g_modal_input;
-static uint32_t g_last_otg_seq;
-static uint32_t g_last_otg_tick;
-static const char * g_view_paths[160];
-static char g_view_bufs[160][800];
+typedef struct {
+    lv_obj_t * row;
+    lv_obj_t * badge;
+    lv_obj_t * icon;
+    lv_obj_t * name_lbl;
+    lv_obj_t * meta_lbl;
+    lv_obj_t * more_btn;
+    lv_obj_t * divider;
+    int        entry_idx;
+} file_row_slot_t;
 
-static lv_obj_t * f_obj(lv_obj_t * parent, int x, int y, int w, int h)
-{
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
-}
+static lv_obj_t *      g_parent;
+static lv_obj_t *      g_subtitle;
+static lv_obj_t *      g_crumb_bar;
+static lv_obj_t *      g_list;
+static lv_obj_t *      g_card;
+static lv_obj_t *      g_empty;
+static lv_obj_t *      g_modal;
+static lv_obj_t *      g_modal_input;
 
-static void set_font(lv_obj_t * label, lv_font_t * font)
-{
-    if (font) lv_obj_set_style_text_font(label, font, 0);
-}
+static file_row_slot_t g_pool[FILE_POOL_SLOTS];
+
+static char            g_root[512];
+static char            g_dir[512];
+static char            g_crumb_paths[FILE_CRUMB_MAX][512];
+static file_entry_t *  g_entries;
+static int             g_entry_count;
+
+static char            g_modal_path[600];
+static char            g_modal_mode; /* 'r' rename, 'd' delete, 'n' new folder, 'a' action sheet */
+static int             g_action_idx = -1;
+
+static uint32_t        g_last_otg_seq;
+static uint32_t        g_last_otg_tick;
 
 static const char * ext_of(const char * name)
 {
@@ -69,11 +78,12 @@ static const char * ext_of(const char * name)
 
 static bool is_audio_ext(const char * name)
 {
-    static const char * exts[] = {
+    static const char * const exts[] = {
         ".wav", ".flac", ".mp3", ".ogg", ".oga", ".aac", ".m4a", ".opus", ".aif", ".aiff"
     };
-    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++)
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
         if (strcasecmp(ext_of(name), exts[i]) == 0) return true;
+    }
     return false;
 }
 
@@ -92,9 +102,63 @@ static void format_size(uint64_t size, char * out, size_t cap)
     else snprintf(out, cap, "%llu B", (unsigned long long) size);
 }
 
+static void format_entry_meta(const file_entry_t * en, char * out, size_t cap)
+{
+    char date[24] = "";
+    if (en->mtime > 0) {
+        struct tm tmv;
+        if (localtime_r(&en->mtime, &tmv)) {
+            snprintf(date, sizeof(date), "%04d-%02d-%02d",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+        }
+    }
+    if (en->dir) {
+        if (date[0]) snprintf(out, cap, "文件夹 · %s", date);
+        else snprintf(out, cap, "文件夹");
+    } else {
+        char sz[32];
+        format_size(en->size, sz, sizeof(sz));
+        if (date[0]) snprintf(out, cap, "%s · %s", sz, date);
+        else snprintf(out, cap, "%s", sz);
+    }
+}
+
+static void entry_badge_style(const file_entry_t * en,
+                              const char ** out_icon,
+                              uint32_t * out_bg,
+                              uint32_t * out_fg)
+{
+    if (en->dir) {
+        /* Folder -> Terracotta Soft */
+        *out_icon = "folder";
+        *out_bg = SHELF_COL_CAT_AUDIO_BG;
+        *out_fg = SHELF_COL_CAT_AUDIO_FG;
+    } else if (is_audio_ext(en->name)) {
+        /* Audio -> Teal Soft */
+        *out_icon = "music_note";
+        *out_bg = SHELF_COL_CAT_CONNECT_BG;
+        *out_fg = SHELF_COL_CAT_CONNECT_FG;
+    } else if (shelf_image_ext_supported(en->name)) {
+        /* Image -> Warm Ochre */
+        *out_icon = "photo_library";
+        *out_bg = SHELF_COL_CAT_FILES_BG;
+        *out_fg = SHELF_COL_CAT_FILES_FG;
+    } else if (shelf_video_is_supported(en->name)) {
+        /* Video -> Slate */
+        *out_icon = "video_library";
+        *out_bg = SHELF_COL_CAT_SYSTEM_BG;
+        *out_fg = SHELF_COL_CAT_SYSTEM_FG;
+    } else {
+        /* Text / Other -> Warm Stone */
+        *out_icon = "description";
+        *out_bg = SHELF_COL_SURFACE_CONTAINER;
+        *out_fg = SHELF_COL_ON_SURFACE_VARIANT;
+    }
+}
+
 static void set_status(const char * text)
 {
-    if (g_status) lv_label_set_text(g_status, text ? text : "");
+    if (g_subtitle) lv_label_set_text(g_subtitle, text ? text : "");
 }
 
 static void close_modal(void)
@@ -106,20 +170,7 @@ static void close_modal(void)
     g_modal_input = NULL;
     g_modal_mode = 0;
     g_modal_path[0] = '\0';
-}
-
-static void update_path_labels(void)
-{
-    if (g_path_label) {
-        const char * rel = g_dir;
-        size_t rl = strlen(g_root);
-        if (strncmp(g_dir, g_root, rl) != 0) rel = "/";
-        else if (g_dir[rl] == '\0') rel = "/";
-        else rel = g_dir + rl;
-        char buf[600];
-        snprintf(buf, sizeof(buf), "存储卡%s", rel);
-        lv_label_set_text(g_path_label, buf);
-    }
+    g_action_idx = -1;
 }
 
 static void refresh_dir(void);
@@ -145,6 +196,115 @@ static void go_parent(void)
     navigate_to(tmp);
 }
 
+static void crumb_back_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    go_parent();
+}
+
+static void crumb_jump_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int idx = (int) (intptr_t) lv_event_get_user_data(e);
+    if (idx < 0 || idx >= FILE_CRUMB_MAX || !g_crumb_paths[idx][0]) return;
+    navigate_to(g_crumb_paths[idx]);
+}
+
+static void rebuild_breadcrumbs(void)
+{
+    if (!g_crumb_bar) return;
+    lv_obj_clean(g_crumb_bar);
+    memset(g_crumb_paths, 0, sizeof(g_crumb_paths));
+
+    const char * labels[FILE_CRUMB_MAX];
+    char seg_storage[FILE_CRUMB_MAX][128];
+    int count = 0;
+
+    snprintf(g_crumb_paths[0], sizeof(g_crumb_paths[0]), "%s", g_root);
+    snprintf(seg_storage[0], sizeof(seg_storage[0]), "存储卡");
+    labels[0] = seg_storage[0];
+    count = 1;
+
+    size_t rl = strlen(g_root);
+    if (strncmp(g_dir, g_root, rl) == 0 && g_dir[rl] != '\0') {
+        const char * p = g_dir + rl;
+        if (*p == '/') p++;
+        char acc[512];
+        snprintf(acc, sizeof(acc), "%s", g_root);
+        while (*p && count < FILE_CRUMB_MAX) {
+            const char * slash = strchr(p, '/');
+            size_t len = slash ? (size_t) (slash - p) : strlen(p);
+            if (len > 0) {
+                if (len >= sizeof(seg_storage[count])) len = sizeof(seg_storage[count]) - 1;
+                memcpy(seg_storage[count], p, len);
+                seg_storage[count][len] = '\0';
+
+                size_t alen = strlen(acc);
+                if (alen + 1 + len < sizeof(acc)) {
+                    if (alen == 0 || acc[alen - 1] != '/') strcat(acc, "/");
+                    strcat(acc, seg_storage[count]);
+                }
+                snprintf(g_crumb_paths[count], sizeof(g_crumb_paths[count]), "%s", acc);
+                labels[count] = seg_storage[count];
+                count++;
+            }
+            if (!slash) break;
+            p = slash + 1;
+        }
+    }
+
+    /* Quick parent-jump icon capsule when inside a subfolder */
+    if (count > 1) {
+        lv_obj_t * up = shelf_ui_box(g_crumb_bar, 0, 0, 44, 44);
+        lv_obj_add_style(up, &g_shelf_styles.btn_secondary, 0);
+        lv_obj_add_style(up, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+        lv_obj_add_flag(up, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(up, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_event_cb(up, crumb_back_cb, LV_EVENT_SHORT_CLICKED, NULL);
+        lv_obj_t * ic = shelf_ui_icon(up, "arrow_back", 0, 0, 20, SHELF_COL_ON_SURFACE);
+        lv_obj_center(ic);
+    }
+
+    for (int i = 0; i < count; i++) {
+        if (i > 0) {
+            lv_obj_t * sep = shelf_ui_icon(g_crumb_bar, "chevron_right", 0, 0, 16,
+                                           SHELF_COL_ON_SURFACE_MUTED);
+            lv_obj_clear_flag(sep, LV_OBJ_FLAG_CLICKABLE);
+        }
+        bool is_current = (i == count - 1);
+        lv_obj_t * pill = shelf_ui_box(g_crumb_bar, 0, 0, LV_SIZE_CONTENT, 44);
+        if (is_current) {
+            lv_obj_add_style(pill, &g_shelf_styles.card_sm, 0);
+            lv_obj_set_style_radius(pill, SHELF_RAD_PILL, 0);
+        } else {
+            lv_obj_add_style(pill, &g_shelf_styles.btn_secondary, 0);
+            lv_obj_add_style(pill, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+            lv_obj_add_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_clear_flag(pill, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_add_event_cb(pill, crumb_jump_cb, LV_EVENT_SHORT_CLICKED,
+                                (void *) (intptr_t) i);
+        }
+        lv_obj_set_style_pad_hor(pill, 16, 0);
+        lv_obj_set_style_pad_ver(pill, 0, 0);
+        lv_obj_set_flex_flow(pill, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(pill, 6, 0);
+
+        if (i == 0) {
+            shelf_ui_icon(pill, "sd_storage", 0, 0, 18,
+                          is_current ? SHELF_COL_PRIMARY : SHELF_COL_ON_SURFACE_VARIANT);
+        }
+        shelf_ui_label(pill, labels[i], SHELF_FONT_BODY,
+                       is_current ? SHELF_COL_ON_SURFACE : SHELF_COL_ON_SURFACE_VARIANT);
+    }
+
+    lv_obj_update_layout(g_crumb_bar);
+    int32_t sr = lv_obj_get_scroll_right(g_crumb_bar);
+    if (sr > 0) {
+        lv_obj_scroll_to_x(g_crumb_bar, lv_obj_get_scroll_x(g_crumb_bar) + sr, LV_ANIM_OFF);
+    }
+}
+
 static void open_audio_file(const char * path)
 {
     shelf_audio_track_t * tracks = NULL;
@@ -152,7 +312,10 @@ static void open_audio_file(const char * path)
     shelf_audio_read_list(&tracks, &count);
     int found = -1;
     for (int i = 0; i < count; i++) {
-        if (strcmp(tracks[i].path, path) == 0) { found = i; break; }
+        if (strcmp(tracks[i].path, path) == 0) {
+            found = i;
+            break;
+        }
     }
     char msg[256];
     if (found >= 0) {
@@ -168,10 +331,8 @@ static void open_audio_file(const char * path)
     set_status(msg);
 }
 
-static void row_clicked_cb(lv_event_t * e)
+static void open_entry_by_index(int idx)
 {
-    lv_event_stop_bubbling(e);
-    int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_entry_count) return;
     const file_entry_t * en = &g_entries[idx];
     char path[800];
@@ -183,49 +344,48 @@ static void row_clicked_cb(lv_event_t * e)
     if (is_audio_ext(en->name)) {
         open_audio_file(path);
     } else if (shelf_video_is_supported(path)) {
-        if (shelf_video_launch(path))
-            set_status("视频播放结束");
-        else
-            set_status("无法启动视频播放器");
+        if (shelf_video_launch(path)) set_status("视频播放结束");
+        else set_status("无法启动视频播放器");
     } else if (shelf_image_ext_supported(en->name)) {
+        const char ** vpaths = (const char **) calloc(160, sizeof(const char *));
+        char (*vbufs)[800] = (char (*)[800]) calloc(160, 800);
         int npaths = 0, cur = 0;
-        for (int i = 0; i < g_entry_count && npaths < 160; i++) {
-            if (g_entries[i].dir || !shelf_image_ext_supported(g_entries[i].name)) continue;
-            int n = snprintf(g_view_bufs[npaths], sizeof(g_view_bufs[npaths]), "%s/%s",
-                             g_dir, g_entries[i].name);
-            if (n <= 0 || n >= (int) sizeof(g_view_bufs[npaths])) continue;
-            g_view_paths[npaths] = g_view_bufs[npaths];
-            if (i == idx) cur = npaths;
-            npaths++;
+        if (vpaths && vbufs) {
+            for (int i = 0; i < g_entry_count && npaths < 160; i++) {
+                if (g_entries[i].dir || !shelf_image_ext_supported(g_entries[i].name)) continue;
+                int n = snprintf(vbufs[npaths], sizeof(vbufs[npaths]), "%s/%s",
+                                 g_dir, g_entries[i].name);
+                if (n <= 0 || n >= (int) sizeof(vbufs[npaths])) continue;
+                vpaths[npaths] = vbufs[npaths];
+                if (i == idx) cur = npaths;
+                npaths++;
+            }
         }
         if (npaths > 0) {
-            shelf_gallery_open_viewer(g_view_paths, npaths, cur);
+            shelf_gallery_open_viewer(vpaths, npaths, cur);
         } else {
             const char * one[1] = { path };
             shelf_gallery_open_viewer(one, 1, 0);
         }
+        free(vbufs);
+        free(vpaths);
     } else {
         set_status("此文件类型暂不支持打开");
     }
 }
 
-static void back_clicked_cb(lv_event_t * e);
+/* =================================================== Modals & Action Sheet */
 
 static void modal_cancel_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    close_modal();
-}
-
-static void modal_backdrop_cb(lv_event_t * e)
-{
-    (void) e;
+    shelf_ime_hide();
     close_modal();
 }
 
 static void modal_confirm_cb(lv_event_t * e)
 {
-    (void) e;
+    lv_event_stop_bubbling(e);
     if (g_modal_mode == 'd') {
         if (unlink(g_modal_path) == 0) {
             set_status("已删除");
@@ -238,17 +398,19 @@ static void modal_confirm_cb(lv_event_t * e)
         refresh_dir();
         return;
     }
+
     const char * name = g_modal_input ? lv_textarea_get_text(g_modal_input) : "";
     if (!name || !name[0] || strchr(name, '/') || strchr(name, '\\') ||
         strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         set_status("名称无效");
         return;
     }
+
     char target[800];
     if (g_modal_mode == 'n') {
         snprintf(target, sizeof(target), "%s/%s", g_dir, name);
         if (mkdir(target, 0755) == 0) set_status("已新建文件夹");
-        else set_status("新建失败");
+        else set_status("新建文件夹失败");
     } else if (g_modal_mode == 'r') {
         char parent_path[600];
         snprintf(parent_path, sizeof(parent_path), "%s", g_modal_path);
@@ -260,79 +422,21 @@ static void modal_confirm_cb(lv_event_t * e)
             else set_status("重命名失败");
         }
     }
+    shelf_ime_hide();
     close_modal();
     refresh_dir();
 }
 
-static void open_input_modal(char mode, const char * path, const char * prompt, const char * initial)
+static void open_input_modal(char mode, const char * path, const char * title,
+                             const char * placeholder, const char * initial)
 {
     close_modal();
     shelf_ime_hide();
     g_modal_mode = mode;
     if (path) snprintf(g_modal_path, sizeof(g_modal_path), "%s", path);
-    g_modal = f_obj(g_parent, 0, 0, SHELF_W, SHELF_H);
-    lv_obj_add_flag(g_modal, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_modal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(g_modal, 150, 0);
-    lv_obj_add_event_cb(g_modal, modal_backdrop_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * card = f_obj(g_modal, 32, 170, 416, 180);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, 22, 0);
-    lv_obj_add_event_cb(card, modal_cancel_cb, LV_EVENT_SHORT_CLICKED, NULL);
-
-    lv_obj_t * p = lv_label_create(card);
-    lv_label_set_text(p, prompt);
-    set_font(p, g_font_14);
-    lv_obj_set_style_text_color(p, lv_color_hex(LIGHT_MUTED), 0);
-    lv_obj_set_pos(p, 18, 14);
-
-    g_modal_input = lv_textarea_create(card);
-    lv_obj_set_pos(g_modal_input, 16, 46);
-    lv_obj_set_size(g_modal_input, 384, 46);
-    lv_textarea_set_one_line(g_modal_input, true);
-    lv_textarea_set_max_length(g_modal_input, 120);
-    set_font(g_modal_input, g_font_18 ? g_font_18 : g_font_14);
-    lv_obj_set_style_text_color(g_modal_input, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_set_style_bg_color(g_modal_input, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(g_modal_input, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(g_modal_input, 1, 0);
-    lv_obj_set_style_border_color(g_modal_input, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(g_modal_input, 24, 0);
-    lv_obj_set_style_radius(g_modal_input, 12, 0);
-    lv_obj_set_style_pad_all(g_modal_input, 8, 0);
-    lv_obj_clear_flag(g_modal_input, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    shelf_ime_attach(g_modal_input);
-    if (initial && initial[0]) lv_textarea_set_text(g_modal_input, initial);
-
-    lv_obj_t * cancel = f_obj(card, 160, 112, 112, 48);
-    lv_obj_add_flag(cancel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(cancel, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(cancel, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_opa(cancel, 28, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(cancel, 16, 0);
-    lv_obj_add_event_cb(cancel, modal_cancel_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * cl = lv_label_create(cancel);
-    lv_label_set_text(cl, "取消");
-    set_font(cl, g_font_14);
-    lv_obj_set_style_text_color(cl, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_center(cl);
-
-    lv_obj_t * ok = f_obj(card, 284, 112, 112, 48);
-    lv_obj_add_flag(ok, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(ok, lv_color_hex(LIGHT_PRIMARY), 0);
-    lv_obj_set_style_bg_opa(ok, LV_OPA_COVER, 0);
-    lv_obj_set_style_opa(ok, 205, LV_STATE_PRESSED);
-    lv_obj_set_style_radius(ok, 16, 0);
-    lv_obj_add_event_cb(ok, modal_confirm_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * ol = lv_label_create(ok);
-    lv_label_set_text(ol, "确定");
-    set_font(ol, g_font_14);
-    lv_obj_set_style_text_color(ol, lv_color_white(), 0);
-    lv_obj_center(ol);
-    shelf_ime_show(g_modal_input);
+    g_modal = shelf_ui_input_dialog(g_parent, title, placeholder, initial, 120,
+                                    &g_modal_input, modal_confirm_cb, modal_cancel_cb, NULL);
+    if (g_modal_input) shelf_ime_show(g_modal_input);
 }
 
 static void open_delete_modal(const char * path, const char * name)
@@ -341,97 +445,192 @@ static void open_delete_modal(const char * path, const char * name)
     shelf_ime_hide();
     g_modal_mode = 'd';
     snprintf(g_modal_path, sizeof(g_modal_path), "%s", path);
-    g_modal = f_obj(g_parent, 0, 0, SHELF_W, SHELF_H);
-    lv_obj_add_flag(g_modal, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_modal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(g_modal, 150, 0);
-    lv_obj_add_event_cb(g_modal, modal_backdrop_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * card = f_obj(g_modal, 50, 270, 380, 190);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, 24, 0);
-    lv_obj_add_event_cb(card, modal_cancel_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * t = lv_label_create(card);
-    lv_label_set_text(t, "确认删除？");
-    set_font(t, g_font_18 ? g_font_18 : g_font_14);
-    lv_obj_set_style_text_color(t, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_set_pos(t, 24, 26);
-    lv_obj_t * s = lv_label_create(card);
-    lv_label_set_text(s, name ? name : "");
-    set_font(s, g_font_12);
-    lv_obj_set_style_text_color(s, lv_color_hex(LIGHT_MUTED), 0);
-    lv_label_set_long_mode(s, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(s, 24, 58);
-    lv_obj_set_size(s, 330, 20);
-    lv_obj_t * cancel = f_obj(card, 24, 112, 156, 48);
-    lv_obj_add_flag(cancel, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(cancel, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(cancel, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_opa(cancel, 28, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(cancel, 18, 0);
-    lv_obj_add_event_cb(cancel, modal_cancel_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * cl = lv_label_create(cancel);
-    lv_label_set_text(cl, "取消");
-    set_font(cl, g_font_14);
-    lv_obj_set_style_text_color(cl, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_center(cl);
-    lv_obj_t * del = f_obj(card, 200, 112, 156, 48);
-    lv_obj_add_flag(del, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(del, lv_color_hex(LIGHT_ERROR), 0);
-    lv_obj_set_style_bg_opa(del, LV_OPA_COVER, 0);
-    lv_obj_set_style_opa(del, 205, LV_STATE_PRESSED);
-    lv_obj_set_style_radius(del, 18, 0);
-    lv_obj_add_event_cb(del, modal_confirm_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * dl = lv_label_create(del);
-    lv_label_set_text(dl, "删除");
-    set_font(dl, g_font_14);
-    lv_obj_set_style_text_color(dl, lv_color_white(), 0);
-    lv_obj_center(dl);
+    char body[256];
+    snprintf(body, sizeof(body), "确定要删除「%s」吗？", name ? name : "");
+    g_modal = shelf_ui_confirm_dialog(g_parent, "确认删除", body,
+                                      "删除", true,
+                                      modal_confirm_cb, modal_cancel_cb, NULL);
 }
 
-static void rename_btn_cb(lv_event_t * e)
+static void action_open_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    int idx = (int) (intptr_t) lv_event_get_user_data(e);
-    if (idx < 0 || idx >= g_entry_count) return;
+    int idx = g_action_idx;
+    close_modal();
+    open_entry_by_index(idx);
+}
+
+static void action_rename_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int idx = g_action_idx;
+    if (idx < 0 || idx >= g_entry_count) {
+        close_modal();
+        return;
+    }
     char path[800];
     snprintf(path, sizeof(path), "%s/%s", g_dir, g_entries[idx].name);
-    open_input_modal('r', path, "重命名", g_entries[idx].name);
+    open_input_modal('r', path, "重命名", "输入新名称", g_entries[idx].name);
 }
 
-static void delete_btn_cb(lv_event_t * e)
+static void action_delete_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    int idx = (int) (intptr_t) lv_event_get_user_data(e);
-    if (idx < 0 || idx >= g_entry_count) return;
+    int idx = g_action_idx;
+    if (idx < 0 || idx >= g_entry_count) {
+        close_modal();
+        return;
+    }
     char path[800];
     snprintf(path, sizeof(path), "%s/%s", g_dir, g_entries[idx].name);
     open_delete_modal(path, g_entries[idx].name);
 }
 
+static void open_file_action_sheet(int idx)
+{
+    if (idx < 0 || idx >= g_entry_count) return;
+    close_modal();
+    shelf_ime_hide();
+    g_modal_mode = 'a';
+    g_action_idx = idx;
+
+    const file_entry_t * en = &g_entries[idx];
+    char meta[80];
+    format_entry_meta(en, meta, sizeof(meta));
+
+    lv_obj_t * card = NULL;
+    g_modal = shelf_ui_bottom_sheet(g_parent, 300, false,
+                                    en->name, meta, modal_cancel_cb, &card);
+    if (!card) return;
+
+    const char * open_label = en->dir ? "打开文件夹" :
+                              is_audio_ext(en->name) ? "播放音频" :
+                              shelf_video_is_supported(en->name) ? "播放视频" :
+                              shelf_image_ext_supported(en->name) ? "查看图片" : "打开";
+    const char * open_icon = en->dir ? "folder" :
+                             (is_audio_ext(en->name) || shelf_video_is_supported(en->name))
+                             ? "play_arrow_fill" : "image";
+
+    lv_obj_t * group = shelf_ui_card_create(card, SHELF_MARGIN_X, 96, SHELF_CONTENT_W, 180);
+    lv_obj_set_style_radius(group, SHELF_RAD_LG, 0);
+
+    shelf_ui_list_row(group, 0, 60, false,
+                      open_icon, SHELF_COL_PRIMARY_CONTAINER, SHELF_COL_PRIMARY,
+                      open_label, NULL, NULL, true, action_open_cb, NULL);
+    shelf_ui_list_row(group, 60, 60, false,
+                      "edit", SHELF_COL_SURFACE_LOW, SHELF_COL_ON_SURFACE_VARIANT,
+                      "重命名", NULL, NULL, true, action_rename_cb, NULL);
+    shelf_row_t del = shelf_ui_list_row(group, 120, 60, true,
+                                        "delete", SHELF_COL_ERROR_CONTAINER, SHELF_COL_ERROR,
+                                        "删除", NULL, NULL, false, action_delete_cb, NULL);
+    if (del.title) {
+        lv_obj_set_style_text_color(del.title, lv_color_hex(SHELF_COL_ERROR), 0);
+    }
+}
+
 static void new_folder_cb(lv_event_t * e)
 {
+    lv_event_stop_bubbling(e);
+    open_input_modal('n', NULL, "新建文件夹", "输入文件夹名称", "");
+}
+
+/* =================================================== Virtualized Row Pool */
+
+static void row_clicked_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int slot = (int) (intptr_t) lv_event_get_user_data(e);
+    if (slot < 0 || slot >= FILE_POOL_SLOTS) return;
+    open_entry_by_index(g_pool[slot].entry_idx);
+}
+
+static void more_btn_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int slot = (int) (intptr_t) lv_event_get_user_data(e);
+    if (slot < 0 || slot >= FILE_POOL_SLOTS) return;
+    open_file_action_sheet(g_pool[slot].entry_idx);
+}
+
+static void bind_row_slot(int slot, int idx)
+{
+    file_row_slot_t * r = &g_pool[slot];
+    if (!r->row) return;
+    if (idx < 0 || idx >= g_entry_count) {
+        r->entry_idx = -1;
+        lv_obj_add_flag(r->row, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    lv_obj_remove_flag(r->row, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_y(r->row, idx * FILE_ROW_H);
+
+    if (r->entry_idx == idx) return;
+    r->entry_idx = idx;
+
+    const file_entry_t * en = &g_entries[idx];
+    const char * icon_name = "description";
+    uint32_t bg = SHELF_COL_SURFACE_CONTAINER;
+    uint32_t fg = SHELF_COL_ON_SURFACE_VARIANT;
+    entry_badge_style(en, &icon_name, &bg, &fg);
+
+    lv_obj_set_style_bg_color(r->badge, lv_color_hex(bg), 0);
+    shelf_icon_set(r->icon, icon_name);
+    lv_obj_set_style_image_recolor(r->icon, lv_color_hex(fg), 0);
+
+    lv_label_set_text(r->name_lbl, en->name);
+    char meta[80];
+    format_entry_meta(en, meta, sizeof(meta));
+    lv_label_set_text(r->meta_lbl, meta);
+
+    if (idx == g_entry_count - 1) lv_obj_add_flag(r->divider, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_remove_flag(r->divider, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void sync_visible_rows(void)
+{
+    if (!g_list || !g_card) return;
+    if (g_entry_count <= 0) {
+        for (int s = 0; s < FILE_POOL_SLOTS; s++) bind_row_slot(s, -1);
+        return;
+    }
+    int32_t sy = lv_obj_get_scroll_y(g_list);
+    if (sy < 0) sy = 0;
+    int first = (int) (sy / FILE_ROW_H);
+    int max_first = g_entry_count > FILE_POOL_SLOTS ? (g_entry_count - FILE_POOL_SLOTS) : 0;
+    if (first > max_first) first = max_first;
+
+    for (int i = 0; i < FILE_POOL_SLOTS; i++) {
+        int idx = first + i;
+        int slot = idx % FILE_POOL_SLOTS;
+        bind_row_slot(slot, idx < g_entry_count ? idx : -1);
+    }
+}
+
+static void list_scroll_cb(lv_event_t * e)
+{
     (void) e;
-    open_input_modal('n', NULL, "新建文件夹", "");
+    sync_visible_rows();
 }
 
 static void refresh_dir(void)
 {
-    if (!g_list) return;
+    if (!g_list || !g_card) return;
     shelf_ime_hide();
     close_modal();
-    lv_obj_clean(g_list);
     g_entry_count = 0;
+
     DIR * d = opendir(g_dir);
     if (!d) {
         set_status("无法读取目录");
-        update_path_labels();
+        rebuild_breadcrumbs();
+        lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
+        if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
         return;
     }
+
     struct dirent * ent;
-    while ((ent = readdir(d)) != NULL && g_entry_count < FILE_MAX_ENTRIES) {
+    while (g_entries && (ent = readdir(d)) != NULL && g_entry_count < FILE_MAX_ENTRIES) {
         if (ent->d_name[0] == '.') continue;
         char path[800];
         snprintf(path, sizeof(path), "%s/%s", g_dir, ent->d_name);
@@ -442,103 +641,60 @@ static void refresh_dir(void)
         snprintf(en->name, sizeof(en->name), "%s", ent->d_name);
         en->dir = S_ISDIR(st.st_mode);
         en->size = (uint64_t) st.st_size;
+        en->mtime = st.st_mtime;
     }
     closedir(d);
+
     if (g_entry_count > 1)
         qsort(g_entries, (size_t) g_entry_count, sizeof(g_entries[0]), entry_cmp);
-    update_path_labels();
 
-    for (int i = 0; i < g_entry_count; i++) {
-        file_entry_t * en = &g_entries[i];
-        int y = i * 74;
-        lv_obj_t * row = f_obj(g_list, 0, y, 448, 66);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_style_bg_color(row, lv_color_hex(LIGHT_SURFACE), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(row, 18, 0);
-        lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) i);
+    rebuild_breadcrumbs();
+    lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
 
-        lv_obj_t * icon = f_obj(row, 12, 13, 40, 40);
-        lv_obj_clear_flag(icon, LV_OBJ_FLAG_CLICKABLE);
-        bool is_img = !en->dir && shelf_image_ext_supported(en->name);
-        uint32_t icon_col = en->dir ? 0xE0A23C :
-                            shelf_video_is_supported(en->name) ? 0xE0663C :
-                            is_audio_ext(en->name) ? 0x3478F6 :
-                            is_img ? 0xE86A5A : 0x6B7385;
-        lv_obj_set_style_bg_color(icon, lv_color_hex(icon_col), 0);
-        lv_obj_set_style_bg_opa(icon, 220, 0);
-        lv_obj_set_style_radius(icon, 12, 0);
-        const char * icon_name = en->dir ? "folder" :
-                                 shelf_video_is_supported(en->name) ? "video_library" :
-                                 is_audio_ext(en->name) ? "music_note" :
-                                 is_img ? "photo_library" : "description";
-        shelf_icon_create(icon, icon_name, 8, 8, 24);
+    for (int s = 0; s < FILE_POOL_SLOTS; s++) g_pool[s].entry_idx = -1;
 
-        lv_obj_t * name = lv_label_create(row);
-        lv_label_set_text(name, en->name);
-        set_font(name, g_font_18 ? g_font_18 : g_font_14);
-        lv_obj_set_style_text_color(name, lv_color_hex(LIGHT_INK), 0);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(name, 64, 10);
-        lv_obj_set_size(name, 280, 24);
-
-        char sub[48];
-        if (en->dir) snprintf(sub, sizeof(sub), "文件夹");
-        else format_size(en->size, sub, sizeof(sub));
-        lv_obj_t * sl = lv_label_create(row);
-        lv_label_set_text(sl, sub);
-        set_font(sl, g_font_12);
-        lv_obj_set_style_text_color(sl, lv_color_hex(LIGHT_MUTED), 0);
-        lv_obj_set_pos(sl, 64, 37);
-
-        lv_obj_t * ren = f_obj(row, 352, 9, 48, 48);
-        lv_obj_add_flag(ren, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(ren, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_style_bg_color(ren, lv_color_hex(LIGHT_SURFACE), 0);
-        lv_obj_set_style_bg_opa(ren, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_opa(ren, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_radius(ren, 24, 0);
-        lv_obj_add_event_cb(ren, rename_btn_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) i);
-        light_icon(ren, "edit", 12, 12, 24);
-
-        lv_obj_t * del = f_obj(row, 400, 9, 48, 48);
-        lv_obj_add_flag(del, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(del, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_style_bg_color(del, lv_color_hex(LIGHT_SURFACE), 0);
-        lv_obj_set_style_bg_opa(del, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_opa(del, 160, LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_radius(del, 24, 0);
-        lv_obj_add_event_cb(del, delete_btn_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) i);
-        light_icon(del, "delete", 12, 12, 24);
+    if (g_entry_count > 0) {
+        int card_h = g_entry_count * FILE_ROW_H;
+        lv_obj_set_size(g_card, SHELF_CONTENT_W, card_h);
+        lv_obj_remove_flag(g_card, LV_OBJ_FLAG_HIDDEN);
+        if (g_empty) lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+        sync_visible_rows();
+        char sub[64];
+        snprintf(sub, sizeof(sub), "%d 个项目", g_entry_count);
+        set_status(sub);
+    } else {
+        lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
+        if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+        sync_visible_rows();
+        set_status("空文件夹");
     }
-    if (g_entry_count == 0) {
-        lv_obj_t * empty = lv_label_create(g_list);
-        lv_label_set_text(empty, "空文件夹");
-        set_font(empty, g_font_18 ? g_font_18 : g_font_14);
-        lv_obj_set_style_text_color(empty, lv_color_hex(LIGHT_MUTED), 0);
-        lv_obj_set_pos(empty, 0, 140);
-        lv_obj_set_width(empty, 448);
-        lv_obj_set_style_text_align(empty, LV_TEXT_ALIGN_CENTER, 0);
-    }
-    lv_obj_t * spacer = f_obj(g_list, 0, g_entry_count * 74 + 40, 1, 40);
-    lv_obj_clear_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
 }
 
-static void back_clicked_cb(lv_event_t * e)
+static void viewer_changed_cb(void * ud)
 {
-    (void) e;
-    go_parent();
+    (void) ud;
+    if (g_parent && g_list) refresh_dir();
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
 {
     (void) app;
-    light_page(parent);
+    shelf_ui_apply_page(parent, false);
+
     g_parent = parent;
+    g_subtitle = NULL;
+    g_crumb_bar = NULL;
+    g_list = NULL;
+    g_card = NULL;
+    g_empty = NULL;
     g_modal = NULL;
     g_modal_input = NULL;
     g_entry_count = 0;
+    g_action_idx = -1;
+    free(g_entries);
+    g_entries = (file_entry_t *) calloc(FILE_MAX_ENTRIES, sizeof(file_entry_t));
+    memset(g_pool, 0, sizeof(g_pool));
+
     if (access("/card", F_OK) == 0) {
         snprintf(g_root, sizeof(g_root), "/card");
     } else {
@@ -547,63 +703,86 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     }
     snprintf(g_dir, sizeof(g_dir), "%s", g_root);
 
-    lv_obj_t * back = f_obj(parent, 16, 40, 48, 48);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(back, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(back, lv_color_hex(LIGHT_SURFACE), 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_opa(back, 160, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(back, 24, 0);
-    lv_obj_add_event_cb(back, back_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    light_icon(back, "arrow_back", 12, 12, 24);
+    /* Large header + visible 48x48 tonal New Folder icon button */
+    shelf_header_t hdr = shelf_ui_header_large(parent, "文件", "存储卡",
+                                               NULL, NULL, NULL, NULL);
+    g_subtitle = hdr.subtitle;
+    shelf_ui_button(parent,
+                    SHELF_W - SHELF_MARGIN_X - SHELF_TOUCH_MIN,
+                    SHELF_HDR_LARGE_TITLE_Y + 4,
+                    SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                    SHELF_BTN_TONAL, "create_new_folder", NULL,
+                    new_folder_cb, NULL);
 
-    g_title = lv_label_create(parent);
-    lv_label_set_text(g_title, "文件");
-    set_font(g_title, g_font_30);
-    lv_obj_set_style_text_color(g_title, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_set_pos(g_title, 84, 50);
+    /* Interactive horizontal breadcrumb capsule bar (44px tall) */
+    g_crumb_bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(g_crumb_bar);
+    lv_obj_set_pos(g_crumb_bar, SHELF_MARGIN_X, 136);
+    lv_obj_set_size(g_crumb_bar, SHELF_CONTENT_W, 44);
+    lv_obj_add_flag(g_crumb_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(g_crumb_bar, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(g_crumb_bar, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(g_crumb_bar, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_flex_flow(g_crumb_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(g_crumb_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(g_crumb_bar, 6, 0);
 
-    g_path_label = lv_label_create(parent);
-    lv_label_set_text(g_path_label, "存储卡");
-    set_font(g_path_label, g_font_14);
-    lv_obj_set_style_text_color(g_path_label, lv_color_hex(LIGHT_MUTED), 0);
-    lv_obj_set_pos(g_path_label, 88, 102);
-    lv_obj_set_size(g_path_label, 228, 20);
-    lv_label_set_long_mode(g_path_label, LV_LABEL_LONG_MODE_DOTS);
+    /* Vertical scroll list containing Porcelain grouped card + pooled rows */
+    g_list = shelf_ui_scroll_col(parent, 0, FILE_LIST_Y, SHELF_W, FILE_LIST_H);
+    lv_obj_set_style_pad_bottom(g_list, 20, 0);
+    lv_obj_add_event_cb(g_list, list_scroll_cb, LV_EVENT_SCROLL, NULL);
 
-    lv_obj_t * add = f_obj(parent, 328, 84, 132, 48);
-    lv_obj_add_flag(add, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(add, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(add, lv_color_hex(LIGHT_PRIMARY), 0);
-    lv_obj_set_style_bg_opa(add, LV_OPA_COVER, 0);
-    lv_obj_set_style_opa(add, 205, LV_STATE_PRESSED);
-    lv_obj_set_style_radius(add, 24, 0);
-    lv_obj_add_event_cb(add, new_folder_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    shelf_icon_create(add, "create_new_folder", 22, 12, 24);
-    lv_obj_t * al = lv_label_create(add);
-    lv_label_set_text(al, "新建文件夹");
-    set_font(al, g_font_12);
-    lv_obj_set_style_text_color(al, lv_color_white(), 0);
-    lv_obj_set_pos(al, 50, 15);
+    g_card = shelf_ui_card_group(g_list, 0, FILE_ROW_H);
 
-    g_status = lv_label_create(parent);
-    set_font(g_status, g_font_12);
-    lv_obj_set_style_text_color(g_status, lv_color_hex(LIGHT_MUTED), 0);
-    lv_obj_set_pos(g_status, 26, 136);
-    lv_obj_set_size(g_status, 430, 18);
-    lv_label_set_text(g_status, "点击音频/视频可直接播放");
+    for (int s = 0; s < FILE_POOL_SLOTS; s++) {
+        lv_obj_t * row = shelf_ui_box(g_card, 0, 0, SHELF_CONTENT_W, FILE_ROW_H);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_style(row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) s);
 
-    g_list = lv_obj_create(parent);
-    lv_obj_remove_style_all(g_list);
-    lv_obj_set_pos(g_list, 16, 164);
-    lv_obj_set_size(g_list, 448, SHELF_H - 164 - 64);
-    lv_obj_set_style_bg_opa(g_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(g_list, 0, 0);
-    lv_obj_set_style_pad_all(g_list, 0, 0);
-    lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(g_list, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_scroll_dir(g_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(g_list, LV_SCROLLBAR_MODE_OFF);
+        /* 36x36 r=10 tonal file-type icon badge */
+        lv_obj_t * badge = shelf_ui_box(row, 16, (FILE_ROW_H - 36) / 2, 36, 36);
+        lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(badge, 10, 0);
+        lv_obj_clear_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t * ic = shelf_ui_icon(badge, "folder", 0, 0, 20, SHELF_COL_CAT_AUDIO_FG);
+        lv_obj_center(ic);
+
+        /* Crisp 18px filename + 14px metadata */
+        lv_obj_t * name_lbl = shelf_ui_label(row, "", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(name_lbl, 64, 13);
+        lv_obj_set_width(name_lbl, 304);
+
+        lv_obj_t * meta_lbl = shelf_ui_label(row, "", SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_MUTED);
+        lv_label_set_long_mode(meta_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(meta_lbl, 64, 41);
+        lv_obj_set_width(meta_lbl, 304);
+
+        /* Visible 48x48 tonal more-action button */
+        lv_obj_t * more = shelf_ui_button(row, SHELF_CONTENT_W - 60, (FILE_ROW_H - 48) / 2,
+                                          SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                                          SHELF_BTN_ICON_TONAL, "more_vert", NULL,
+                                          more_btn_cb, (void *) (intptr_t) s);
+
+        lv_obj_t * div = shelf_ui_divider(row, 64, FILE_ROW_H - 1, SHELF_CONTENT_W - 80, false);
+
+        g_pool[s].row = row;
+        g_pool[s].badge = badge;
+        g_pool[s].icon = ic;
+        g_pool[s].name_lbl = name_lbl;
+        g_pool[s].meta_lbl = meta_lbl;
+        g_pool[s].more_btn = more;
+        g_pool[s].divider = div;
+        g_pool[s].entry_idx = -1;
+    }
+
+    g_empty = shelf_ui_empty_state(parent, 270, "folder", "此文件夹为空",
+                                   "点击右上角按钮可新建文件夹");
+    lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+
+    shelf_gallery_set_change_cb(viewer_changed_cb, NULL);
 
     shelf_otg_state_t ost;
     shelf_otg_get_state(&ost);
@@ -631,13 +810,20 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
+    shelf_gallery_set_change_cb(NULL, NULL);
+    shelf_gallery_close_viewer();
     close_modal();
     shelf_ime_hide();
+    free(g_entries);
+    g_entries = NULL;
+    memset(g_pool, 0, sizeof(g_pool));
     g_parent = NULL;
+    g_subtitle = NULL;
+    g_crumb_bar = NULL;
     g_list = NULL;
-    g_title = NULL;
-    g_path_label = NULL;
-    g_status = NULL;
+    g_card = NULL;
+    g_empty = NULL;
+    g_entry_count = 0;
 }
 
 static const shelf_app_ops_t g_files_ops = {

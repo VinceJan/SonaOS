@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
-#include "shelf_light.h"
 #include "shelf_app_api.h"
 #include "shelf_ime.h"
+#include "shelf_ui_kit.h"
 #include "shelf_video.h"
 #include "shelf_icon.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,35 +15,51 @@
 #include <unistd.h>
 
 #define VIDEO_MAX_ITEMS 128
-#define VIDEO_NAME_MAX 192
-#define VIDEO_PATH_MAX 768
+#define VIDEO_NAME_MAX  192
+#define VIDEO_PATH_MAX  768
+#define VIDEO_CARD_H    88
+#define VIDEO_CARD_GAP  12
+#define VIDEO_LIST_Y    140
+#define VIDEO_LIST_H    (SHELF_HOME_SAFE_Y - VIDEO_LIST_Y) /* 614 px */
 
 typedef struct {
-    char name[VIDEO_NAME_MAX];
-    char path[VIDEO_PATH_MAX];
+    char     name[VIDEO_NAME_MAX];
+    char     path[VIDEO_PATH_MAX];
     uint64_t size;
 } video_item_t;
 
-static lv_obj_t * g_parent;
-static lv_obj_t * g_list;
-static lv_obj_t * g_status;
-static lv_obj_t * g_empty;
-static video_item_t g_items[VIDEO_MAX_ITEMS];
-static int g_count;
+static lv_obj_t *   g_parent;
+static lv_obj_t *   g_subtitle;
+static lv_obj_t *   g_list;
+static lv_obj_t *     g_empty;
+static video_item_t * g_items;
+static int            g_count;
 
-static lv_obj_t * v_obj(lv_obj_t * parent, int x, int y, int w, int h)
-{
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
-}
+static lv_style_t   g_thumb_style;
+static lv_style_t   g_play_badge_style;
+static bool         g_video_styles_init;
 
-static void set_font(lv_obj_t * l, lv_font_t * f)
+static void init_video_styles(void)
 {
-    if (f) lv_obj_set_style_text_font(l, f, 0);
+    if (g_video_styles_init) return;
+    lv_style_init(&g_thumb_style);
+    lv_style_set_bg_color(&g_thumb_style, lv_color_hex(SHELF_DARK_CANVAS));
+    lv_style_set_bg_opa(&g_thumb_style, LV_OPA_COVER);
+    lv_style_set_radius(&g_thumb_style, 10);
+    lv_style_set_border_width(&g_thumb_style, 1);
+    lv_style_set_border_color(&g_thumb_style, lv_color_hex(SHELF_DARK_OUTLINE));
+    lv_style_set_shadow_width(&g_thumb_style, 0);
+    lv_style_set_pad_all(&g_thumb_style, 0);
+
+    lv_style_init(&g_play_badge_style);
+    lv_style_set_bg_color(&g_play_badge_style, lv_color_hex(SHELF_COL_PRIMARY));
+    lv_style_set_bg_opa(&g_play_badge_style, LV_OPA_COVER);
+    lv_style_set_radius(&g_play_badge_style, SHELF_RAD_PILL);
+    lv_style_set_border_width(&g_play_badge_style, 0);
+    lv_style_set_shadow_width(&g_play_badge_style, 0);
+    lv_style_set_pad_all(&g_play_badge_style, 0);
+
+    g_video_styles_init = true;
 }
 
 static void format_size(uint64_t size, char * out, size_t cap)
@@ -55,6 +72,14 @@ static void format_size(uint64_t size, char * out, size_t cap)
         snprintf(out, cap, "%llu B", (unsigned long long) size);
 }
 
+static const char * format_label_for(const char * name)
+{
+    const char * dot = strrchr(name ? name : "", '.');
+    if (!dot) return "VIDEO";
+    if (strcasecmp(dot, ".mpg") == 0 || strcasecmp(dot, ".mpeg") == 0) return "MPEG-1";
+    return "VIDEO";
+}
+
 static int item_cmp(const void * a, const void * b)
 {
     const video_item_t * x = (const video_item_t *) a;
@@ -64,7 +89,7 @@ static int item_cmp(const void * a, const void * b)
 
 static void set_status(const char * text)
 {
-    if (g_status) lv_label_set_text(g_status, text ? text : "");
+    if (g_subtitle) lv_label_set_text(g_subtitle, text ? text : "");
 }
 
 static void scan_dir(const char * dir)
@@ -72,7 +97,7 @@ static void scan_dir(const char * dir)
     DIR * d = opendir(dir);
     if (!d) return;
     struct dirent * ent;
-    while ((ent = readdir(d)) != NULL && g_count < VIDEO_MAX_ITEMS) {
+    while (g_items && (ent = readdir(d)) != NULL && g_count < VIDEO_MAX_ITEMS) {
         if (ent->d_name[0] == '.') continue;
         if (!shelf_video_is_supported(ent->d_name)) continue;
         char full[VIDEO_PATH_MAX];
@@ -99,7 +124,7 @@ static void row_clicked_cb(lv_event_t * e)
     char msg[256];
     snprintf(msg, sizeof(msg), "正在播放：%s", g_items[idx].name);
     set_status(msg);
-    /* Let LVGL draw the status line before the child takes over fb0. */
+    /* Let LVGL flush the status line before the child process takes over fb0. */
     lv_refr_now(NULL);
     bool ok = shelf_video_launch(g_items[idx].path);
     set_status(ok ? "播放结束" : "无法启动视频播放器（请确认已安装 shelf-video）");
@@ -123,93 +148,84 @@ static void rebuild_list(void)
 
     lv_obj_clean(g_list);
     for (int i = 0; i < g_count; i++) {
-        video_item_t * it = &g_items[i];
-        int y = i * 78;
-        lv_obj_t * row = v_obj(g_list, 0, y, 448, 70);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_style_bg_color(row, lv_color_hex(LIGHT_SURFACE), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(row, 18, 0);
-        lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_SHORT_CLICKED,
+        const video_item_t * it = &g_items[i];
+        int y = i * (VIDEO_CARD_H + VIDEO_CARD_GAP);
+
+        lv_obj_t * card = shelf_ui_box(g_list, SHELF_MARGIN_X, y, SHELF_CONTENT_W, VIDEO_CARD_H);
+        lv_obj_add_style(card, &g_shelf_styles.card_sm, 0);
+        lv_obj_add_style(card, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_event_cb(card, row_clicked_cb, LV_EVENT_SHORT_CLICKED,
                             (void *) (intptr_t) i);
 
-        lv_obj_t * icon = v_obj(row, 12, 14, 42, 42);
-        lv_obj_clear_flag(icon, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_bg_color(icon, lv_color_hex(0xE0663C), 0);
-        lv_obj_set_style_bg_opa(icon, 230, 0);
-        lv_obj_set_style_radius(icon, 12, 0);
-        shelf_icon_create(icon, "video_library", 9, 9, 24);
+        /* 112x64 (16:9) Warm Obsidian thumbnail box with centered Terracotta play badge */
+        lv_obj_t * thumb = shelf_ui_box(card, 12, 12, 112, 64);
+        lv_obj_add_style(thumb, &g_thumb_style, 0);
+        lv_obj_clear_flag(thumb, LV_OBJ_FLAG_CLICKABLE);
 
-        lv_obj_t * name = lv_label_create(row);
-        lv_label_set_text(name, it->name);
-        set_font(name, g_font_18 ? g_font_18 : g_font_14);
-        lv_obj_set_style_text_color(name, lv_color_hex(LIGHT_INK), 0);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(name, 68, 10);
-        lv_obj_set_size(name, 356, 24);
+        lv_obj_t * play_badge = shelf_ui_box(thumb, (112 - 34) / 2, (64 - 34) / 2, 34, 34);
+        lv_obj_add_style(play_badge, &g_play_badge_style, 0);
+        lv_obj_clear_flag(play_badge, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t * play_ic = shelf_ui_icon(play_badge, "play_arrow_fill", 0, 0, 18,
+                                           SHELF_COL_CANVAS);
+        lv_obj_center(play_ic);
 
-        char sub[48];
-        format_size(it->size, sub, sizeof(sub));
-        lv_obj_t * sl = lv_label_create(row);
-        lv_label_set_text(sl, sub);
-        set_font(sl, g_font_12);
-        lv_obj_set_style_text_color(sl, lv_color_hex(LIGHT_MUTED), 0);
-        lv_obj_set_pos(sl, 68, 38);
+        /* Right-side title & format/size metadata */
+        lv_obj_t * title = shelf_ui_label(card, it->name, SHELF_FONT_BODY_LG,
+                                          SHELF_COL_ON_SURFACE);
+        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(title, 138, 18);
+        lv_obj_set_width(title, SHELF_CONTENT_W - 154);
+
+        char sz[32], meta[72];
+        format_size(it->size, sz, sizeof(sz));
+        snprintf(meta, sizeof(meta), "%s · %s", format_label_for(it->name), sz);
+        lv_obj_t * sub = shelf_ui_label(card, meta, SHELF_FONT_BODY, 0x5C5852);
+        lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(sub, 138, 48);
+        lv_obj_set_width(sub, SHELF_CONTENT_W - 154);
     }
-    if (g_count == 0 && g_empty) {
-        lv_label_set_text(g_empty,
-                          "还没有视频\n把 MPEG-1 (.mpg) 文件放到\n存储卡 Videos 文件夹");
-        lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(g_empty);
-    } else if (g_empty) {
-        lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_t * spacer = v_obj(g_list, 0, g_count * 78 + 24, 1, 40);
-    lv_obj_clear_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
 
-    char st[64];
-    snprintf(st, sizeof(st), "%d 个视频", g_count);
-    set_status(st);
+    if (g_count > 0) {
+        lv_obj_t * spacer = shelf_ui_box(g_list, 0,
+                                         g_count * (VIDEO_CARD_H + VIDEO_CARD_GAP) + 8,
+                                         1, 16);
+        lv_obj_clear_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
+        if (g_empty) lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+        char st[64];
+        snprintf(st, sizeof(st), "%d 个视频", g_count);
+        set_status(st);
+    } else {
+        if (g_empty) {
+            lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(g_empty);
+        }
+        set_status("暂无视频");
+    }
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
 {
     (void) app;
+    init_video_styles();
+    shelf_ui_apply_page(parent, false);
+
     g_parent = parent;
+    g_subtitle = NULL;
     g_list = NULL;
-    g_status = NULL;
     g_empty = NULL;
+    free(g_items);
+    g_items = (video_item_t *) calloc(VIDEO_MAX_ITEMS, sizeof(video_item_t));
 
-    light_page(parent);
-    light_title(parent, "视频", 52);
+    shelf_header_t hdr = shelf_ui_header_large(parent, "视频", "正在扫描...",
+                                               NULL, NULL, NULL, NULL);
+    g_subtitle = hdr.subtitle;
 
-    g_status = lv_label_create(parent);
-    lv_label_set_text(g_status, "");
-    set_font(g_status, g_font_12);
-    lv_obj_set_style_text_color(g_status, lv_color_hex(LIGHT_MUTED), 0);
-    lv_obj_set_pos(g_status, 28, 130);
-    lv_obj_set_size(g_status, 430, 20);
+    g_list = shelf_ui_scroll_col(parent, 0, VIDEO_LIST_Y, SHELF_W, VIDEO_LIST_H);
 
-    g_list = lv_obj_create(parent);
-    lv_obj_remove_style_all(g_list);
-    lv_obj_set_pos(g_list, 16, 164);
-    lv_obj_set_size(g_list, 448, SHELF_H - 164 - 56);
-    lv_obj_set_style_bg_opa(g_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(g_list, 0, 0);
-    lv_obj_set_style_pad_all(g_list, 0, 0);
-    lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(g_list, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_scroll_dir(g_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(g_list, LV_SCROLLBAR_MODE_OFF);
-
-    g_empty = lv_label_create(parent);
-    set_font(g_empty, g_font_18 ? g_font_18 : g_font_14);
-    lv_obj_set_style_text_color(g_empty, lv_color_hex(LIGHT_MUTED), 0);
-    lv_obj_set_style_text_align(g_empty, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(g_empty, 16, 164 + 150);
-    lv_obj_set_size(g_empty, 448, 140);
-    lv_label_set_text(g_empty, "");
+    g_empty = shelf_ui_empty_state(parent, 250, "video_library", "暂无视频",
+                                   "将 MPEG-1 (.mpg / .mpeg) 视频放到\n存储卡 Videos 文件夹");
     lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
 
     rebuild_list();
@@ -223,9 +239,12 @@ static void app_destroy(void)
 {
     shelf_ime_hide();
     g_parent = NULL;
+    g_subtitle = NULL;
     g_list = NULL;
-    g_status = NULL;
     g_empty = NULL;
+    free(g_items);
+    g_items = NULL;
+    g_count = 0;
 }
 
 static const shelf_app_ops_t g_video_ops = {

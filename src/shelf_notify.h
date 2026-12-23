@@ -29,5 +29,6 @@ bool shelf_notify_cancel_all(const char * app_id);
 int shelf_notify_list(shelf_notification_t * out, int max);
 bool shelf_notify_dismiss(const char * file);
 void shelf_notify_clear_all(void);
+uint32_t shelf_notify_seq(void);
 
 #endif

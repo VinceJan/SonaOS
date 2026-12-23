@@ -1,4 +1,6 @@
 #include "shelf.h"
+#include "shelf_theme.h"
+#include "shelf_ui_kit.h"
 #include "shelf_app_api.h"
 #include "shelf_notify_ui.h"
 #include "shelf_drawer.h"
@@ -16,33 +18,49 @@
 #include "shelf_icon.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/reboot.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define ICON_SIZE 84
-#define ICON_X 16
-#define ICON_Y 0
-#define CELL_W 116
-#define CELL_H 112
-#define ROW_PITCH 124
-#define GRID_X 12
-#define GRID_Y 10
-#define LABEL_Y 88
+/* Home grid geometry aligned to SHELF_MARGIN_X=20 / SHELF_CONTENT_W=440
+ * with regenerated 80x80 Matte Ceramic Squircle icons. */
+#define ICON_SIZE 80
+#define ICON_X 15
+#define ICON_Y 6
+#define CELL_W 110
+#define CELL_H 116
+#define ROW_PITCH 128
+#define GRID_X 20
+#define GRID_Y 8
+#define LABEL_Y 92
 
 #define TV_Y 52
-#define TV_H 528
-#define DOTS_Y 592
-#define DOCK_X 24
-#define DOCK_Y 628
-#define DOCK_W 432
-#define DOCK_H 120
-#define DOCK_CELL_W 108
-#define DOCK_CELL_H 100
-#define HOME_BAR_Y 784
+#define TV_H 524
+#define DOTS_Y 590
+#define DOCK_X 20
+#define DOCK_Y 622
+#define DOCK_W 440
+#define DOCK_H 112
+#define DOCK_PAD_X 12
+#define DOCK_CELL_W 104
+#define DOCK_CELL_H 96
+#define HOME_BAR_W 134
+#define HOME_BAR_H 5
+#define HOME_BAR_Y SHELF_HOME_PILL_Y
+
+#define HOME_RING_COL        0xE2DDD4
+#define HOME_INDICATOR_LIGHT 0x1E1D1B
+#define HOME_INDICATOR_DUAL  0x8E8A82
+#define HOME_INDICATOR_DARK  0xF5F3EE
 
 typedef struct shelf_cell {
     lv_obj_t * obj;
@@ -69,6 +87,19 @@ typedef struct {
     shelf_cell_t * cell;
 } transition_t;
 
+/* Shared static styles for launcher chrome (64MB RAM mandate). */
+static lv_style_t s_style_home_bg;
+static lv_style_t s_style_ring;
+static lv_style_t s_style_cell_idle;
+static lv_style_t s_style_cell_pressed;
+static lv_style_t s_style_cell_drag;
+static lv_style_t s_style_cell_label;
+static lv_style_t s_style_dot_active;
+static lv_style_t s_style_dot_idle;
+static lv_style_t s_style_toast;
+static lv_style_t s_style_status_hit;
+static bool s_launcher_styles_inited;
+
 static lv_obj_t * g_scr;
 static lv_obj_t * g_tileview;
 static lv_obj_t * g_tiles[SHELF_MAX_PAGES];
@@ -93,7 +124,7 @@ static lv_obj_t * g_batt_fill;
 static lv_obj_t * g_batt_label;
 static lv_obj_t * g_batt_bolt;
 static lv_point_precise_t g_batt_bolt_pts[6] = {
-    {10, 0}, {4, 8}, {8, 8}, {5, 16}, {12, 6}, {8, 6}
+    {15, 0}, {10, 6}, {14, 6}, {11, 12}, {17, 5}, {13, 5}
 };
 static lv_obj_t * g_toast;
 static lv_obj_t * g_toast_label;
@@ -126,6 +157,16 @@ static int g_last_minute = -1;
 static int g_last_year = -1;
 static int g_last_otg_count = -1;
 static uint32_t g_last_net_audio_check;
+static int g_last_wifi_vis = -1;
+static int g_last_bt_vis = -1;
+static bool g_last_batt_valid;
+static bool g_last_batt_present;
+static int g_last_batt_pct = -1;
+static bool g_last_batt_charging;
+static bool g_last_batt_full;
+
+static const void * g_font_mmap;
+static size_t g_font_mmap_size;
 
 static void update_connectivity_icons(void);
 
@@ -138,15 +179,81 @@ static void ui_screen_set(bool on);
 static void show_toast(const char * text, uint32_t ms);
 static void ui_key_event_cb(const shelf_key_event_t * ev, void * user);
 
-static uint32_t shade(uint32_t color, int pct)
+static void init_launcher_styles(void)
 {
-    int r = (int) ((color >> 16) & 0xff) * pct / 100;
-    int g = (int) ((color >> 8) & 0xff) * pct / 100;
-    int b = (int) (color & 0xff) * pct / 100;
-    if (r > 255) r = 255;
-    if (g > 255) g = 255;
-    if (b > 255) b = 255;
-    return (uint32_t) ((r << 16) | (g << 8) | b);
+    if (s_launcher_styles_inited) return;
+    if (!g_shelf_styles.initialized) shelf_theme_init();
+
+    /* Solid Warm Stone backdrop — zero vertical gradient to avoid RGB565 banding. */
+    lv_style_init(&s_style_home_bg);
+    lv_style_set_bg_color(&s_style_home_bg, lv_color_hex(SHELF_COL_WALLPAPER_BASE));
+    lv_style_set_bg_opa(&s_style_home_bg, LV_OPA_COVER);
+    lv_style_set_bg_grad_dir(&s_style_home_bg, LV_GRAD_DIR_NONE);
+    lv_style_set_border_width(&s_style_home_bg, 0);
+    lv_style_set_pad_all(&s_style_home_bg, 0);
+
+    /* Subtle 1px concentric acoustic wave rings. */
+    lv_style_init(&s_style_ring);
+    lv_style_set_bg_opa(&s_style_ring, LV_OPA_TRANSP);
+    lv_style_set_border_width(&s_style_ring, 1);
+    lv_style_set_border_color(&s_style_ring, lv_color_hex(HOME_RING_COL));
+    lv_style_set_border_opa(&s_style_ring, LV_OPA_COVER);
+    lv_style_set_radius(&s_style_ring, LV_RADIUS_CIRCLE);
+    lv_style_set_shadow_width(&s_style_ring, 0);
+
+    /* Grid/dock cell states. */
+    lv_style_init(&s_style_cell_idle);
+    lv_style_set_radius(&s_style_cell_idle, 22);
+    lv_style_set_bg_opa(&s_style_cell_idle, LV_OPA_TRANSP);
+    lv_style_set_border_width(&s_style_cell_idle, 0);
+
+    lv_style_init(&s_style_cell_pressed);
+    lv_style_set_bg_color(&s_style_cell_pressed, lv_color_hex(HOME_RING_COL));
+    lv_style_set_bg_opa(&s_style_cell_pressed, 175);
+
+    lv_style_init(&s_style_cell_drag);
+    lv_style_set_bg_color(&s_style_cell_drag, lv_color_hex(SHELF_COL_SURFACE_CARD));
+    lv_style_set_bg_opa(&s_style_cell_drag, 232);
+    lv_style_set_border_width(&s_style_cell_drag, 2);
+    lv_style_set_border_color(&s_style_cell_drag, lv_color_hex(SHELF_COL_PRIMARY));
+    lv_style_set_border_opa(&s_style_cell_drag, LV_OPA_COVER);
+
+    lv_style_init(&s_style_cell_label);
+    if (SHELF_FONT_BODY) lv_style_set_text_font(&s_style_cell_label, SHELF_FONT_BODY);
+    lv_style_set_text_color(&s_style_cell_label, lv_color_hex(SHELF_COL_INK_PILL));
+    lv_style_set_text_align(&s_style_cell_label, LV_TEXT_ALIGN_CENTER);
+
+    /* Refined page indicator pills. */
+    lv_style_init(&s_style_dot_active);
+    lv_style_set_bg_color(&s_style_dot_active, lv_color_hex(SHELF_COL_INK_PILL));
+    lv_style_set_bg_opa(&s_style_dot_active, LV_OPA_COVER);
+    lv_style_set_radius(&s_style_dot_active, 3);
+
+    lv_style_init(&s_style_dot_idle);
+    lv_style_set_bg_color(&s_style_dot_idle, lv_color_hex(SHELF_COL_OUTLINE));
+    lv_style_set_bg_opa(&s_style_dot_idle, LV_OPA_COVER);
+    lv_style_set_radius(&s_style_dot_idle, 3);
+
+    /* Global Ink Charcoal toast pill. */
+    lv_style_init(&s_style_toast);
+    lv_style_set_bg_color(&s_style_toast, lv_color_hex(SHELF_COL_INK_PILL));
+    lv_style_set_bg_opa(&s_style_toast, 245);
+    lv_style_set_radius(&s_style_toast, SHELF_RAD_PILL);
+    lv_style_set_border_width(&s_style_toast, 1);
+    lv_style_set_border_color(&s_style_toast, lv_color_hex(SHELF_DARK_OUTLINE));
+    lv_style_set_border_opa(&s_style_toast, LV_OPA_COVER);
+    lv_style_set_pad_hor(&s_style_toast, 22);
+    lv_style_set_pad_ver(&s_style_toast, 10);
+    lv_style_set_min_width(&s_style_toast, 136);
+    lv_style_set_max_width(&s_style_toast, 400);
+    lv_style_set_shadow_width(&s_style_toast, 0);
+
+    /* Status bar pill touch buttons. */
+    lv_style_init(&s_style_status_hit);
+    lv_style_set_bg_opa(&s_style_status_hit, LV_OPA_TRANSP);
+    lv_style_set_radius(&s_style_status_hit, 22);
+
+    s_launcher_styles_inited = true;
 }
 
 static int lerp(int a, int b, int t)
@@ -183,14 +290,43 @@ static void log_input_devices(void)
     }
 }
 
-static lv_font_t * load_font(const char * relative, int size)
+static void init_shared_font_mmap(const char * relative)
 {
+    if (g_font_mmap) return;
     char path[640];
     shelf_path(path, sizeof(path), relative);
-    char fs[700];
-    snprintf(fs, sizeof(fs), "S:%s", path);
-    lv_font_t * f = lv_tiny_ttf_create_file(fs, size);
-    if (!f) shelf_log("font load failed: %s (%dpx)", fs, size);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        void * map = mmap(NULL, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            /* Random glyph/table lookups inside a 16MB CJK TTF would trigger
+             * 128KB sequential kernel readahead without MADV_RANDOM. */
+            (void) madvise(map, (size_t) st.st_size, MADV_RANDOM);
+            g_font_mmap = map;
+            g_font_mmap_size = (size_t) st.st_size;
+            shelf_log("font: mmap shared %s (%zu KB)", path, g_font_mmap_size / 1024);
+        }
+    }
+    close(fd);
+}
+
+static lv_font_t * load_font(const char * relative, int size, size_t cache_cnt)
+{
+    lv_font_t * f = NULL;
+    if (g_font_mmap && g_font_mmap_size > 0) {
+        f = lv_tiny_ttf_create_data_ex(g_font_mmap, g_font_mmap_size, size,
+                                       LV_FONT_KERNING_NONE, cache_cnt);
+    }
+    if (!f) {
+        char path[640];
+        shelf_path(path, sizeof(path), relative);
+        char fs[700];
+        snprintf(fs, sizeof(fs), "S:%s", path);
+        f = lv_tiny_ttf_create_file_ex(fs, size, LV_FONT_KERNING_NONE, cache_cnt);
+        if (!f) shelf_log("font load failed: %s (%dpx)", fs, size);
+    }
     return f;
 }
 
@@ -202,38 +338,30 @@ static lv_obj_t * create_art(lv_obj_t * parent, const shelf_app_t * app, int x, 
         snprintf(src, sizeof(src), "S:%s", app->icon);
         lv_image_set_src(img, src);
         lv_obj_set_pos(img, x, y);
+        lv_obj_set_size(img, ICON_SIZE, ICON_SIZE);
+        lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CONTAIN);
         lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
         return img;
     }
 
-    lv_obj_t * tile = lv_obj_create(parent);
-    lv_obj_remove_style_all(tile);
-    lv_obj_set_pos(tile, x, y);
-    lv_obj_set_size(tile, ICON_SIZE, ICON_SIZE);
+    lv_obj_t * tile = shelf_ui_box(parent, x, y, ICON_SIZE, ICON_SIZE);
     lv_obj_set_style_bg_color(tile, lv_color_hex(app->color), 0);
     lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(tile, 20, 0);
+    lv_obj_set_style_radius(tile, 18, 0);
+    lv_obj_set_style_border_width(tile, 1, 0);
+    lv_obj_set_style_border_color(tile, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
     lv_obj_clear_flag(tile, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
 
     char ch[8];
     first_utf8(app->name, ch);
-    lv_obj_t * l = lv_label_create(tile);
-    lv_label_set_text(l, ch);
-    if (g_font_30) lv_obj_set_style_text_font(l, g_font_30, 0);
-    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_obj_t * l = shelf_ui_label(tile, ch, SHELF_FONT_TITLE_LG, SHELF_COL_ON_PRIMARY);
     lv_obj_center(l);
     return tile;
 }
 
 static lv_obj_t * new_obj(lv_obj_t * parent, int x, int y, int w, int h)
 {
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
+    return shelf_ui_box(parent, x, y, w, h);
 }
 
 static void cell_event_cb(lv_event_t * e);
@@ -253,10 +381,8 @@ static shelf_cell_t * build_cell(lv_obj_t * parent, shelf_cell_t * storage, int 
                               page >= 0 ? CELL_H : DOCK_CELL_H);
     storage->obj = cell;
     lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_radius(cell, 22, 0);
-    lv_obj_set_style_bg_color(cell, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_opa(cell, 24, LV_STATE_PRESSED);
+    lv_obj_add_style(cell, &s_style_cell_idle, 0);
+    lv_obj_add_style(cell, &s_style_cell_pressed, LV_STATE_PRESSED);
 
     const shelf_app_t * app = &g_apps[app_index];
     storage->art = create_art(cell, app, icon_x, icon_y);
@@ -264,11 +390,10 @@ static shelf_cell_t * build_cell(lv_obj_t * parent, shelf_cell_t * storage, int 
     if (show_label) {
         lv_obj_t * label = lv_label_create(cell);
         lv_label_set_text(label, app->name);
-        if (g_font_14) lv_obj_set_style_text_font(label, g_font_14, 0);
-        lv_obj_set_style_text_color(label, lv_color_hex(0xE8EBF4), 0);
-        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_pos(label, 0, LABEL_Y);
-        lv_obj_set_width(label, CELL_W);
+        lv_obj_add_style(label, &s_style_cell_label, 0);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_obj_set_pos(label, 2, LABEL_Y);
+        lv_obj_set_width(label, CELL_W - 4);
         storage->label = label;
     }
 
@@ -307,8 +432,8 @@ static void trans_complete_cb(lv_anim_t * a)
 {
     transition_t * tr = (transition_t *) a->var;
     if (tr->opening) {
-        /* The app view is created while the opaque card still covers the
-         * screen, then the card goes away so there is no flash. */
+        /* Build the app view while the Warm Alabaster card covers the viewport,
+         * then remove the card so the handoff is seamless without any flash. */
         show_app_view(tr->app_index);
         trans_delete(tr);
         g_busy = false;
@@ -325,6 +450,9 @@ static void trans_complete_cb(lv_anim_t * a)
         g_open_cell = NULL;
         g_busy = false;
         shelf_notify_ui_set_chrome_visible(true);
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
     }
 }
 
@@ -338,17 +466,17 @@ static void trans_anim_cb(void * var, int32_t t)
         y = lerp(tr->y0, 0, t);
         w = lerp(ICON_SIZE, SHELF_W, t);
         h = lerp(ICON_SIZE, SHELF_H, t);
-        rad = lerp(22, 0, t);
-        bg_opa = t < 250 ? t * 255 / 250 : 255;
-        art_opa = t < 450 ? 255 : (t >= 900 ? 0 : 255 * (900 - t) / 450);
+        rad = lerp(20, 0, t);
+        bg_opa = t < 220 ? t * 255 / 220 : 255;
+        art_opa = t < 360 ? 255 : (t >= 820 ? 0 : 255 * (820 - t) / 460);
     } else {
         x = lerp(0, tr->x0, t);
         y = lerp(0, tr->y0, t);
         w = lerp(SHELF_W, ICON_SIZE, t);
         h = lerp(SHELF_H, ICON_SIZE, t);
-        rad = lerp(0, 22, t);
-        bg_opa = t > 800 ? (1000 - t) * 255 / 200 : 255;
-        art_opa = t < 500 ? 0 : (t - 500) * 255 / 500;
+        rad = lerp(0, 20, t);
+        bg_opa = t > 780 ? (1000 - t) * 255 / 220 : 255;
+        art_opa = t < 420 ? 0 : (t >= 880 ? 255 : (t - 420) * 255 / 460);
     }
     if (bg_opa < 0) bg_opa = 0;
     if (bg_opa > 255) bg_opa = 255;
@@ -358,6 +486,7 @@ static void trans_anim_cb(void * var, int32_t t)
     lv_obj_set_pos(tr->card, x, y);
     lv_obj_set_size(tr->card, w, h);
     lv_obj_set_style_radius(tr->card, rad, 0);
+    lv_obj_set_style_border_width(tr->card, rad > 2 ? 1 : 0, 0);
     lv_obj_set_style_bg_opa(tr->card, (lv_opa_t) bg_opa, 0);
     lv_obj_set_pos(tr->art, (w - ICON_SIZE) / 2, (h - ICON_SIZE) / 2);
     lv_obj_set_style_opa(tr->art, (lv_opa_t) art_opa, 0);
@@ -378,32 +507,34 @@ static void trans_start(bool opening, shelf_cell_t * cell, int app_index, int x0
     lv_obj_add_flag(g_trans.blocker, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_opa(g_trans.blocker, LV_OPA_TRANSP, 0);
 
+    /* Light Warm Alabaster (#F8F7F4) morphing card — eliminates dark navy flash. */
     g_trans.card = new_obj(lv_layer_top(), opening ? x0 : 0, opening ? y0 : 0,
                            opening ? ICON_SIZE : SHELF_W, opening ? ICON_SIZE : SHELF_H);
     lv_obj_clear_flag(g_trans.card, LV_OBJ_FLAG_CLICKABLE);
     const shelf_app_t * app = &g_apps[app_index];
-    lv_obj_set_style_bg_color(g_trans.card, lv_color_hex(shade(app->color, 34)), 0);
+    lv_obj_set_style_bg_color(g_trans.card, lv_color_hex(SHELF_COL_CANVAS), 0);
     lv_obj_set_style_bg_opa(g_trans.card, opening ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(g_trans.card, opening ? 22 : 0, 0);
+    lv_obj_set_style_radius(g_trans.card, opening ? 20 : 0, 0);
     lv_obj_set_style_clip_corner(g_trans.card, true, 0);
-    lv_obj_set_style_border_width(g_trans.card, 0, 0);
+    lv_obj_set_style_border_width(g_trans.card, opening ? 1 : 0, 0);
+    lv_obj_set_style_border_color(g_trans.card, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
     lv_obj_set_style_pad_all(g_trans.card, 0, 0);
 
     g_trans.art = create_art(g_trans.card, app, 0, 0);
     lv_obj_set_pos(g_trans.art, (lv_obj_get_width(g_trans.card) - ICON_SIZE) / 2,
                    (lv_obj_get_height(g_trans.card) - ICON_SIZE) / 2);
     lv_obj_set_style_opa(g_trans.art, opening ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_image_opa(g_trans.art, opening ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
 
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, &g_trans);
     lv_anim_set_values(&a, 0, 1000);
-    lv_anim_set_duration(&a, 320);
+    lv_anim_set_duration(&a, SHELF_ANIM_ZOOM_MS);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, trans_anim_cb);
     lv_anim_set_completed_cb(&a, trans_complete_cb);
     lv_anim_start(&a);
-    (void) 0;
 }
 
 static void start_open(shelf_cell_t * cell, int app_index)
@@ -424,9 +555,7 @@ static void start_close(void)
     shelf_ime_hide();
     int x0, y0;
     compute_icon_rect(g_open_cell, &x0, &y0);
-    /* The dismissal card is opaque on its first frame; reveal the home/main
-     * screen (the page holding the app icon) underneath it before shrinking,
-     * instead of animating over the still-visible app view. */
+    /* Reveal the home screen underneath before shrinking the card back to its icon. */
     if (g_app_view) lv_obj_add_flag(g_app_view, LV_OBJ_FLAG_HIDDEN);
     trans_start(false, g_open_cell, g_open_app, x0, y0);
 }
@@ -522,15 +651,43 @@ static void ui_screen_set(bool on)
     }
 }
 
+static void toast_hide_done_cb(lv_anim_t * a)
+{
+    (void) a;
+    if (!g_toast_visible && g_toast) {
+        lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void show_toast(const char * text, uint32_t ms)
 {
     if (!g_toast || !g_toast_label) return;
+    bool was_visible = g_toast_visible;
     lv_label_set_text(g_toast_label, text ? text : "");
     lv_obj_remove_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(g_toast);
     g_toast_visible = true;
     g_toast_start = lv_tick_get();
     g_toast_ms = ms ? ms : 2000;
+
+    if (!was_visible) {
+        lv_obj_set_y(g_toast, 38);
+        lv_obj_update_layout(g_toast);
+        shelf_anim_move_y(g_toast, 52, SHELF_ANIM_MICRO_MS, NULL);
+        shelf_anim_opa(g_toast, LV_OPA_TRANSP, LV_OPA_COVER, SHELF_ANIM_MICRO_MS, NULL);
+    } else {
+        lv_anim_delete(g_toast, NULL);
+        lv_obj_set_y(g_toast, 52);
+        lv_obj_set_style_opa(g_toast, LV_OPA_COVER, 0);
+    }
+}
+
+static void hide_toast_animated(void)
+{
+    if (!g_toast_visible || !g_toast) return;
+    g_toast_visible = false;
+    shelf_anim_move_y(g_toast, 40, SHELF_ANIM_MICRO_MS, NULL);
+    shelf_anim_opa(g_toast, LV_OPA_COVER, LV_OPA_TRANSP, SHELF_ANIM_MICRO_MS, toast_hide_done_cb);
 }
 
 static void run_target_action(int action)
@@ -622,99 +779,110 @@ static void keys_timer_cb(lv_timer_t * timer)
 
 static void build_battery_widget(void)
 {
-    /* Home status bar only: app views cover g_scr, so system status does not
-     * float over app headers. */
-    g_batt_group = new_obj(g_scr, 280, 8, 92, 26);
+    /* Home status bar only (x=288..372, clear of WiFi/BT at 214..282 and bell at 376..424). */
+    g_batt_group = new_obj(g_scr, 288, 10, 84, 24);
     lv_obj_clear_flag(g_batt_group, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_batt_group, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t * shell = new_obj(g_batt_group, 0, 5, 34, 16);
+    lv_obj_t * shell = new_obj(g_batt_group, 0, 4, 32, 16);
     lv_obj_clear_flag(shell, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_border_width(shell, 2, 0);
-    lv_obj_set_style_border_color(shell, lv_color_hex(0xE8ECF5), 0);
-    lv_obj_set_style_border_opa(shell, 200, 0);
-    lv_obj_set_style_radius(shell, 4, 0);
+    lv_obj_set_style_border_color(shell, lv_color_hex(SHELF_COL_INK_PILL), 0);
+    lv_obj_set_style_border_opa(shell, 215, 0);
+    lv_obj_set_style_radius(shell, 5, 0);
     lv_obj_set_style_bg_opa(shell, LV_OPA_TRANSP, 0);
-    lv_obj_t * nub = new_obj(g_batt_group, 34, 10, 3, 6);
+
+    lv_obj_t * nub = new_obj(g_batt_group, 33, 9, 3, 6);
     lv_obj_clear_flag(nub, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(nub, lv_color_hex(0xE8ECF5), 0);
-    lv_obj_set_style_bg_opa(nub, 200, 0);
+    lv_obj_set_style_bg_color(nub, lv_color_hex(SHELF_COL_INK_PILL), 0);
+    lv_obj_set_style_bg_opa(nub, 215, 0);
     lv_obj_set_style_radius(nub, 1, 0);
+
     g_batt_fill = new_obj(shell, 2, 2, 2, 8);
     lv_obj_clear_flag(g_batt_fill, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_radius(g_batt_fill, 1, 0);
-    lv_obj_set_style_bg_color(g_batt_fill, lv_color_hex(0xE8ECF5), 0);
+    lv_obj_set_style_radius(g_batt_fill, 2, 0);
+    lv_obj_set_style_bg_color(g_batt_fill, lv_color_hex(SHELF_COL_INK_PILL), 0);
     lv_obj_set_style_bg_opa(g_batt_fill, LV_OPA_COVER, 0);
+
     g_batt_bolt = lv_line_create(shell);
     lv_line_set_points(g_batt_bolt, g_batt_bolt_pts, 6);
     lv_obj_set_pos(g_batt_bolt, 0, 0);
-    lv_obj_set_size(g_batt_bolt, 16, 16);
+    lv_obj_set_size(g_batt_bolt, 28, 12);
     lv_obj_clear_flag(g_batt_bolt, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_line_width(g_batt_bolt, 2, 0);
-    lv_obj_set_style_line_color(g_batt_bolt, lv_color_white(), 0);
+    lv_obj_set_style_line_color(g_batt_bolt, lv_color_hex(SHELF_COL_ON_PRIMARY), 0);
     lv_obj_set_style_line_rounded(g_batt_bolt, true, 0);
     lv_obj_add_flag(g_batt_bolt, LV_OBJ_FLAG_HIDDEN);
-    g_batt_label = lv_label_create(g_batt_group);
-    if (g_font_12) lv_obj_set_style_text_font(g_batt_label, g_font_12, 0);
-    lv_obj_set_style_text_color(g_batt_label, lv_color_hex(0xE8ECF5), 0);
-    lv_obj_set_pos(g_batt_label, 42, 2);
-    lv_obj_set_width(g_batt_label, 50);
-    lv_label_set_text(g_batt_label, "");
+
+    g_batt_label = shelf_ui_label(g_batt_group, "", SHELF_FONT_CAPTION, SHELF_COL_INK_PILL);
+    lv_obj_set_pos(g_batt_label, 40, 4);
+    lv_obj_set_width(g_batt_label, 44);
 }
 
 static void refresh_battery_ui(const shelf_battery_state_t * st)
 {
     if (!g_batt_group) return;
-    if (!st || !st->present || st->percent < 0) {
+    bool present = st && st->present && st->percent >= 0;
+    int pct = present ? st->percent : -1;
+    if (pct > 100) pct = 100;
+    bool charging = present && st->charging;
+    bool full = present && st->full;
+
+    if (g_last_batt_valid &&
+        g_last_batt_present == present &&
+        g_last_batt_pct == pct &&
+        g_last_batt_charging == charging &&
+        g_last_batt_full == full) {
+        return;
+    }
+    g_last_batt_valid = true;
+    g_last_batt_present = present;
+    g_last_batt_pct = pct;
+    g_last_batt_charging = charging;
+    g_last_batt_full = full;
+
+    if (!present) {
         lv_obj_add_flag(g_batt_group, LV_OBJ_FLAG_HIDDEN);
         return;
     }
     lv_obj_remove_flag(g_batt_group, LV_OBJ_FLAG_HIDDEN);
-    int pct = st->percent;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    int w = pct * 26 / 100;
+    int w = pct * 24 / 100;
     if (pct > 0 && w < 2) w = 2;
-    if (w > 26) w = 26;
+    if (w > 24) w = 24;
     lv_obj_set_width(g_batt_fill, w);
-    uint32_t col = (st->charging || st->full) ? 0x34C759 :
-                   pct < 10 ? 0xE5484D : 0xE8ECF5;
+
+    uint32_t col = (charging || full) ? SHELF_COL_SUCCESS :
+                   pct < 10 ? SHELF_COL_ERROR : SHELF_COL_INK_PILL;
     lv_obj_set_style_bg_color(g_batt_fill, lv_color_hex(col), 0);
     lv_obj_set_style_text_color(g_batt_label, lv_color_hex(col), 0);
+
     if (g_batt_bolt) {
-        if (st->charging && !st->full) {
+        if (charging && !full) {
             lv_obj_remove_flag(g_batt_bolt, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(g_batt_bolt);
         } else {
             lv_obj_add_flag(g_batt_bolt, LV_OBJ_FLAG_HIDDEN);
         }
     }
+
     char buf[32];
-    if (st->full) snprintf(buf, sizeof(buf), "100%%");
+    if (full) snprintf(buf, sizeof(buf), "100%%");
     else snprintf(buf, sizeof(buf), "%d%%", pct);
     lv_label_set_text(g_batt_label, buf);
-    if (st->charging && st->percent <= 100) {
-        /* Keep the percentage compact; the green fill/text marks charging. */
-    }
 }
 
 static void build_global_status(void)
 {
     build_battery_widget();
 
-    g_toast = new_obj(lv_layer_top(), 130, 46, 220, 38);
+    g_toast = new_obj(lv_layer_top(), 0, 52, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_add_style(g_toast, &s_style_toast, 0);
+    lv_obj_align(g_toast, LV_ALIGN_TOP_MID, 0, 52);
     lv_obj_clear_flag(g_toast, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_toast, lv_color_hex(0x1C2436), 0);
-    lv_obj_set_style_bg_opa(g_toast, 242, 0);
-    lv_obj_set_style_radius(g_toast, 19, 0);
-    lv_obj_set_style_border_width(g_toast, 1, 0);
-    lv_obj_set_style_border_color(g_toast, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(g_toast, 32, 0);
     lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
-    g_toast_label = lv_label_create(g_toast);
-    if (g_font_14) lv_obj_set_style_text_font(g_toast_label, g_font_14, 0);
-    lv_obj_set_style_text_color(g_toast_label, lv_color_white(), 0);
-    lv_label_set_text(g_toast_label, "");
+
+    g_toast_label = shelf_ui_label(g_toast, "", SHELF_FONT_BODY, SHELF_COL_ON_INK_PILL);
+    lv_obj_set_style_text_align(g_toast_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(g_toast_label);
 
     g_screen_off_catcher = new_obj(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
@@ -735,13 +903,10 @@ static void show_app_view(int app_index)
     }
     const shelf_app_t * app = &g_apps[app_index];
 
+    /* Default Warm Alabaster canvas (zero dark slate gradient). */
     g_app_view = new_obj(g_scr, 0, 0, SHELF_W, SHELF_H);
+    shelf_ui_apply_page(g_app_view, false);
     lv_obj_add_flag(g_app_view, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_app_view, lv_color_hex(shade(app->color, 36)), 0);
-    lv_obj_set_style_bg_grad_color(g_app_view, lv_color_hex(0x070A10), 0);
-    lv_obj_set_style_bg_grad_dir(g_app_view, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(g_app_view, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(g_app_view, 0, 0);
     lv_obj_add_event_cb(g_app_view, app_view_gesture_cb, LV_EVENT_GESTURE, NULL);
 
     const shelf_app_ops_t * ops = shelf_app_ops_find(app->id);
@@ -749,57 +914,55 @@ static void show_app_view(int app_index)
         g_current_ops = ops;
         ops->create(g_app_view, app);
     } else {
-        lv_obj_t * art = create_art(g_app_view, app, 28, 56);
-        (void) art;
+        /* Placeholder view for unimplemented demo apps in Tactile Acoustic Light style. */
+        shelf_ui_header_sub(g_app_view, app->name, "Shelf 演示应用", home_bar_clicked_cb, NULL);
 
-        lv_obj_t * title = lv_label_create(g_app_view);
-        lv_label_set_text(title, app->name);
-        if (g_font_30) lv_obj_set_style_text_font(title, g_font_30, 0);
-        lv_obj_set_style_text_color(title, lv_color_white(), 0);
-        lv_obj_set_pos(title, 132, 68);
+        lv_obj_t * id_card = shelf_ui_card_group(g_app_view, 132, 112);
+        create_art(id_card, app, 16, 16);
 
-        lv_obj_t * subtitle = lv_label_create(g_app_view);
-        lv_label_set_text(subtitle, "Shelf 预览 · 演示页面");
-        if (g_font_14) lv_obj_set_style_text_font(subtitle, g_font_14, 0);
-        lv_obj_set_style_text_color(subtitle, lv_color_hex(0xB8C0CF), 0);
-        lv_obj_set_pos(subtitle, 134, 114);
+        lv_obj_t * name_lbl = shelf_ui_label(id_card, app->name,
+                                             SHELF_FONT_TITLE_MD, SHELF_COL_ON_SURFACE);
+        lv_obj_set_pos(name_lbl, 112, 26);
+        lv_obj_set_width(name_lbl, SHELF_CONTENT_W - 128);
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
 
-        lv_obj_t * card = new_obj(g_app_view, 32, 220, SHELF_W - 64, 240);
-        lv_obj_set_style_bg_color(card, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(card, 16, 0);
-        lv_obj_set_style_radius(card, 28, 0);
-        lv_obj_set_style_border_width(card, 1, 0);
-        lv_obj_set_style_border_color(card, lv_color_white(), 0);
-        lv_obj_set_style_border_opa(card, 22, 0);
+        char meta[96];
+        if (app->version[0]) {
+            snprintf(meta, sizeof(meta), "%s · v%s", app->id, app->version);
+        } else {
+            snprintf(meta, sizeof(meta), "ID: %s", app->id);
+        }
+        lv_obj_t * meta_lbl = shelf_ui_label(id_card, meta,
+                                             SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_VARIANT);
+        lv_obj_set_pos(meta_lbl, 112, 62);
+        lv_obj_set_width(meta_lbl, SHELF_CONTENT_W - 128);
+        lv_label_set_long_mode(meta_lbl, LV_LABEL_LONG_DOT);
 
-        lv_obj_t * big = lv_label_create(card);
-        lv_label_set_text(big, app->name);
-        if (g_font_30) lv_obj_set_style_text_font(big, g_font_30, 0);
-        lv_obj_set_style_text_color(big, lv_color_white(), 0);
-        lv_obj_align(big, LV_ALIGN_CENTER, 0, -18);
-
-        lv_obj_t * small = lv_label_create(card);
-        lv_label_set_text(small, "应用内容待接入");
-        if (g_font_14) lv_obj_set_style_text_font(small, g_font_14, 0);
-        lv_obj_set_style_text_color(small, lv_color_hex(0xB9C2D2), 0);
-        lv_obj_align(small, LV_ALIGN_CENTER, 0, 30);
+        shelf_ui_empty_state(g_app_view, 292, "info", "演示页面待接入",
+                             "当前应用尚未实现原生界面，向上滑动或点击左上角返回桌面");
     }
 
-    /* Only the centered home indicator is a close target. The rest of the
-     * bottom 48px stays available to app lists/controls; a full-width hit
-     * strip used to swallow taps on bottom rows. */
-    lv_obj_t * hit = new_obj(g_app_view, (SHELF_W - 160) / 2, 752, 160, 48);
+    /* Centered Home Indicator hit zone strictly within y=756..800 so it never
+     * interferes with floating bottom navigation bars (y=674..750). */
+    const int hit_w = 180;
+    lv_obj_t * hit = new_obj(g_app_view, (SHELF_W - hit_w) / 2,
+                             SHELF_HOME_HIT_Y, hit_w, SHELF_H - SHELF_HOME_HIT_Y);
     lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(hit, home_bar_clicked_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_clear_flag(hit, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(hit, home_bar_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(hit, app_view_gesture_cb, LV_EVENT_GESTURE, NULL);
 
-    lv_obj_t * bar = new_obj(hit, (160 - 120) / 2, 32, 120, 5);
+    /* Adapt indicator color to dark-init apps; otherwise use neutral warm stone
+     * (#8E8A82) that stays cleanly legible across both Warm Alabaster and
+     * dynamic Warm Obsidian subviews (e.g. Music WPS / Gallery Viewer). */
+    lv_color_t bg = lv_obj_get_style_bg_color(g_app_view, 0);
+    bool is_dark = lv_color_luminance(bg) < 128;
+
+    lv_obj_t * bar = new_obj(hit, (hit_w - HOME_BAR_W) / 2,
+                             HOME_BAR_Y - SHELF_HOME_HIT_Y, HOME_BAR_W, HOME_BAR_H);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0x817B86), 0);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(bar, 1, 0);
-    lv_obj_set_style_border_color(bar, lv_color_hex(0x8E8E93), 0);
-    lv_obj_set_style_border_opa(bar, 80, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(is_dark ? HOME_INDICATOR_DARK : HOME_INDICATOR_DUAL), 0);
+    lv_obj_set_style_bg_opa(bar, is_dark ? 175 : 205, 0);
     lv_obj_set_style_radius(bar, 3, 0);
     (void) g_home_bar;
 }
@@ -826,6 +989,7 @@ static void drag_start(shelf_cell_t * cell)
     g_suppress_click_until = lv_tick_get() + 600;
     shelf_log("drag start %s (page %d slot %d)", g_apps[cell->app].id, cell->page, cell->slot);
     lv_obj_clear_flag(g_tileview, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_style(cell->obj, &s_style_cell_drag, 0);
     lv_obj_move_foreground(cell->obj);
 }
 
@@ -881,7 +1045,7 @@ static void animate_cell_pos(lv_obj_t * obj, int to_x, int to_y)
     lv_anim_set_duration(&a, 180);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, move_anim_exec);
-    lv_anim_set_completed_cb(&a, move_anim_done);
+    lv_anim_set_deleted_cb(&a, move_anim_done);
     lv_anim_start(&a);
 }
 
@@ -950,6 +1114,7 @@ static void drag_end(shelf_cell_t * cell, bool dropped)
     g_dragging = false;
     g_drag_cell = NULL;
     g_suppress_click_until = lv_tick_get() + 450;
+    lv_obj_remove_style(cell->obj, &s_style_cell_drag, 0);
     lv_obj_add_flag(g_tileview, LV_OBJ_FLAG_SCROLLABLE);
 
     if (dropped && target != cell->slot) {
@@ -983,33 +1148,42 @@ static void cell_event_cb(lv_event_t * e)
 
 static void update_dots(int page)
 {
-    for (int i = 0; i < g_page_count && i < SHELF_MAX_PAGES; i++)
-        if (g_dots[i]) lv_obj_set_style_bg_opa(g_dots[i], i == page ? LV_OPA_COVER : 70, 0);
+    if (g_page_count <= 0) return;
+    const int active_w = 18;
+    const int idle_w = 6;
+    const int gap = 8;
+    int total = active_w + (g_page_count - 1) * idle_w + (g_page_count - 1) * gap;
+    int cx = (SHELF_W - total) / 2;
+
+    for (int i = 0; i < g_page_count && i < SHELF_MAX_PAGES; i++) {
+        if (!g_dots[i]) continue;
+        bool act = (i == page);
+        int w = act ? active_w : idle_w;
+        lv_obj_remove_style(g_dots[i], &s_style_dot_active, 0);
+        lv_obj_remove_style(g_dots[i], &s_style_dot_idle, 0);
+        lv_obj_add_style(g_dots[i], act ? &s_style_dot_active : &s_style_dot_idle, 0);
+        lv_obj_set_pos(g_dots[i], cx, DOTS_Y);
+        lv_obj_set_size(g_dots[i], w, 6);
+        cx += w + gap;
+    }
 }
 
 static void build_dots(void)
 {
-    int total = g_page_count * 8 + (g_page_count - 1) * 4;
-    int start = (SHELF_W - total) / 2;
-    for (int i = 0; i < g_page_count; i++) {
-        lv_obj_t * d = new_obj(g_scr, start + i * 12, DOTS_Y, 8, 8);
-        lv_obj_set_style_radius(d, 4, 0);
-        lv_obj_set_style_bg_color(d, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(d, i == 0 ? LV_OPA_COVER : 70, 0);
+    for (int i = 0; i < g_page_count && i < SHELF_MAX_PAGES; i++) {
+        lv_obj_t * d = new_obj(g_scr, 0, DOTS_Y, 6, 6);
         lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
         g_dots[i] = d;
     }
+    update_dots(0);
 }
 
 static void build_dock(void)
 {
+    /* Porcelain Floating Dock (#FFFFFF, r=28, 1px #E5E1D9 hairline). */
     g_dock = new_obj(g_scr, DOCK_X, DOCK_Y, DOCK_W, DOCK_H);
-    lv_obj_set_style_bg_color(g_dock, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(g_dock, 18, 0);
-    lv_obj_set_style_radius(g_dock, 34, 0);
-    lv_obj_set_style_border_width(g_dock, 1, 0);
-    lv_obj_set_style_border_color(g_dock, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(g_dock, 20, 0);
+    lv_obj_add_style(g_dock, &g_shelf_styles.card, 0);
+    lv_obj_set_style_radius(g_dock, SHELF_RAD_XXL, 0);
     lv_obj_clear_flag(g_dock, LV_OBJ_FLAG_CLICKABLE);
 
     static const char * dock_ids[] = { "music", "settings", "files", "clock" };
@@ -1019,7 +1193,8 @@ static void build_dock(void)
         if (idx < 0) continue;
         int slot = g_dock_count++;
         build_cell(g_dock, &g_dock_cells[slot], idx, -1, slot,
-                   slot * DOCK_CELL_W, 6, 12, 4, false);
+                   DOCK_PAD_X + slot * DOCK_CELL_W, 8,
+                   (DOCK_CELL_W - ICON_SIZE) / 2, (DOCK_CELL_H - ICON_SIZE) / 2, false);
     }
 }
 
@@ -1064,8 +1239,7 @@ static void ui_timer_cb(lv_timer_t * t)
     }
     shelf_lockscreen_update(&bst);
     if (g_toast_visible && lv_tick_elaps(g_toast_start) >= g_toast_ms) {
-        g_toast_visible = false;
-        if (g_toast) lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
+        hide_toast_animated();
     }
     int alarm_h = 0, alarm_m = 0;
     if (shelf_clock_alarm_due(&alarm_h, &alarm_m)) {
@@ -1146,18 +1320,34 @@ static void update_connectivity_icons(void)
     shelf_wifi_get_state(&wifi);
     shelf_bt_get_state(&bt);
     if (g_wifi_status_icon) {
-        lv_opa_t opa = !wifi.enabled ? 70 : (wifi.associated ? 230 : 140);
-        lv_obj_set_style_opa(g_wifi_status_icon, opa, 0);
+        int vis = !wifi.enabled ? 0 : (wifi.associated ? 2 : 1);
+        if (vis != g_last_wifi_vis) {
+            g_last_wifi_vis = vis;
+            uint32_t col = vis == 0 ? SHELF_COL_ON_SURFACE_MUTED :
+                           (vis == 2 ? SHELF_COL_INK_PILL : SHELF_COL_ON_SURFACE_VARIANT);
+            lv_opa_t opa = vis == 0 ? 115 : (vis == 2 ? LV_OPA_COVER : 185);
+            lv_obj_set_style_image_recolor(g_wifi_status_icon, lv_color_hex(col), 0);
+            lv_obj_set_style_opa(g_wifi_status_icon, opa, 0);
+        }
     }
     if (g_bt_status_icon) {
         bool connected = bt.connected || bt.audio_connected;
-        lv_opa_t opa = !bt.enabled ? 70 : (connected ? 230 : 150);
-        lv_obj_set_style_opa(g_bt_status_icon, opa, 0);
+        int vis = !bt.enabled ? 0 : (connected ? 2 : 1);
+        if (vis != g_last_bt_vis) {
+            g_last_bt_vis = vis;
+            uint32_t col = vis == 0 ? SHELF_COL_ON_SURFACE_MUTED :
+                           (vis == 2 ? SHELF_COL_INK_PILL : SHELF_COL_ON_SURFACE_VARIANT);
+            lv_opa_t opa = vis == 0 ? 115 : (vis == 2 ? LV_OPA_COVER : 185);
+            lv_obj_set_style_image_recolor(g_bt_status_icon, lv_color_hex(col), 0);
+            lv_obj_set_style_opa(g_bt_status_icon, opa, 0);
+        }
     }
 }
 
 static void build_home(void)
 {
+    init_launcher_styles();
+
     g_busy = false;
     g_dragging = false;
     g_drag_cell = NULL;
@@ -1168,23 +1358,17 @@ static void build_home(void)
     g_last_minute = -1;
     g_last_year = -1;
 
-    lv_obj_set_style_bg_color(g_scr, lv_color_hex(0x14203A), 0);
-    lv_obj_set_style_bg_grad_color(g_scr, lv_color_hex(0x070A12), 0);
-    lv_obj_set_style_bg_grad_dir(g_scr, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(g_scr, LV_OPA_COVER, 0);
+    /* Warm Stone Architectural Backdrop (#EFECE6) + concentric 1px #E2DDD4 acoustic wave rings. */
+    lv_obj_add_style(g_scr, &s_style_home_bg, 0);
     lv_obj_clear_flag(g_scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t * g1 = new_obj(g_scr, -150, -150, 480, 480);
-    lv_obj_set_style_radius(g1, 240, 0);
-    lv_obj_set_style_bg_color(g1, lv_color_hex(0x2F6BFF), 0);
-    lv_obj_set_style_bg_opa(g1, 20, 0);
-    lv_obj_clear_flag(g1, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t * ring_inner = new_obj(g_scr, 240 - 170, 290 - 170, 340, 340);
+    lv_obj_add_style(ring_inner, &s_style_ring, 0);
+    lv_obj_clear_flag(ring_inner, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t * g2 = new_obj(g_scr, 220, 470, 420, 420);
-    lv_obj_set_style_radius(g2, 210, 0);
-    lv_obj_set_style_bg_color(g2, lv_color_hex(0x7D3CFF), 0);
-    lv_obj_set_style_bg_opa(g2, 14, 0);
-    lv_obj_clear_flag(g2, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t * ring_outer = new_obj(g_scr, 240 - 260, 290 - 260, 520, 520);
+    lv_obj_add_style(ring_outer, &s_style_ring, 0);
+    lv_obj_clear_flag(ring_outer, LV_OBJ_FLAG_CLICKABLE);
 
     g_page_count = (g_app_count + SHELF_PAGE_SIZE - 1) / SHELF_PAGE_SIZE;
     if (g_page_count < 1) g_page_count = 1;
@@ -1227,53 +1411,48 @@ static void build_home(void)
     build_dots();
     build_dock();
 
-    g_home_bar = new_obj(g_scr, (SHELF_W - 120) / 2, HOME_BAR_Y, 120, 5);
-    lv_obj_set_style_bg_color(g_home_bar, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(g_home_bar, 200, 0);
+    /* Subtle Ink Charcoal home pill on Warm Stone home screen. */
+    g_home_bar = new_obj(g_scr, (SHELF_W - HOME_BAR_W) / 2, HOME_BAR_Y, HOME_BAR_W, HOME_BAR_H);
+    lv_obj_set_style_bg_color(g_home_bar, lv_color_hex(HOME_INDICATOR_LIGHT), 0);
+    lv_obj_set_style_bg_opa(g_home_bar, 95, 0);
     lv_obj_set_style_radius(g_home_bar, 3, 0);
     lv_obj_clear_flag(g_home_bar, LV_OBJ_FLAG_CLICKABLE);
 
-    g_time_label = lv_label_create(g_scr);
-    if (g_font_18) lv_obj_set_style_text_font(g_time_label, g_font_18, 0);
-    lv_obj_set_style_text_color(g_time_label, lv_color_hex(0xE8ECF5), 0);
-    lv_obj_set_pos(g_time_label, 24, 8);
-    lv_label_set_text(g_time_label, "--:--");
+    /* Status bar (y=0..44): Ink Charcoal time + brand/debug + WiFi/BT + battery + power. */
+    g_time_label = shelf_ui_label(g_scr, "--:--", SHELF_FONT_BODY_LG, SHELF_COL_INK_PILL);
+    lv_obj_set_pos(g_time_label, 20, 10);
 
     if (shelf_debug_enabled()) {
-        g_debug_label = lv_label_create(g_scr);
-        if (g_font_12) lv_obj_set_style_text_font(g_debug_label, g_font_12, 0);
-        lv_obj_set_style_text_color(g_debug_label, lv_color_hex(0x9AA6B8), 0);
-        lv_obj_set_pos(g_debug_label, 150, 12);
-        lv_label_set_text(g_debug_label, "0fps 0M");
+        g_debug_label = shelf_ui_label(g_scr, "0fps 0M",
+                                       SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+        lv_obj_set_pos(g_debug_label, 88, 14);
     } else {
         g_debug_label = NULL;
-        lv_obj_t * brand = lv_label_create(g_scr);
-        if (g_font_12) lv_obj_set_style_text_font(brand, g_font_12, 0);
-        lv_obj_set_style_text_color(brand, lv_color_hex(0x8C97A8), 0);
+        lv_obj_t * brand = shelf_ui_label(g_scr, "SHELF",
+                                          SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
         lv_obj_set_style_text_letter_space(brand, 2, 0);
-        lv_obj_set_pos(brand, 94, 12);
-        lv_label_set_text(brand, "SHELF");
+        lv_obj_set_pos(brand, 88, 14);
     }
 
-    /* Visible control-center entry between the brand/debug text and battery
-     * (x=280), clear of the layer-top bell/power. */
-    lv_obj_t * cc_btn = new_obj(g_scr, 216, 0, 64, 48);
+    /* Control-center tap target (WiFi + BT), clear of top hotzone (0..200) and battery (288..372). */
+    lv_obj_t * cc_btn = new_obj(g_scr, 214, 0, 68, SHELF_STATUS_BAR_H);
+    lv_obj_add_style(cc_btn, &s_style_status_hit, 0);
+    lv_obj_add_style(cc_btn, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
     lv_obj_add_flag(cc_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(cc_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(cc_btn, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(cc_btn, 0, 0);
-    lv_obj_set_style_bg_opa(cc_btn, 18, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(cc_btn, 24, 0);
     lv_obj_add_event_cb(cc_btn, home_control_center_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_wifi_status_icon = shelf_icon_create(cc_btn, "wifi", 6, 12, 24);
-    g_bt_status_icon = shelf_icon_create(cc_btn, "bluetooth", 34, 12, 24);
+    g_wifi_status_icon = shelf_ui_icon(cc_btn, "wifi", 8, 11, 22, SHELF_COL_INK_PILL);
+    g_bt_status_icon = shelf_ui_icon(cc_btn, "bluetooth", 36, 11, 22, SHELF_COL_INK_PILL);
     update_connectivity_icons();
 
-    shelf_icon_create(g_scr, "power_settings_new", 440, 12, 24);
-    lv_obj_t * power_hit = new_obj(g_scr, 424, 0, 56, 48);
+    /* Power button (short press = reboot to HiByOS, long press = power off). */
+    lv_obj_t * power_hit = new_obj(g_scr, 428, 0, 48, SHELF_STATUS_BAR_H);
+    lv_obj_add_style(power_hit, &s_style_status_hit, 0);
+    lv_obj_add_style(power_hit, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
     lv_obj_add_flag(power_hit, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(power_hit, power_action_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(power_hit, power_action_cb, LV_EVENT_LONG_PRESSED, NULL);
+    shelf_ui_icon(power_hit, "power_settings_new", 13, 11, 22, SHELF_COL_ON_SURFACE_VARIANT);
 
     update_clock();
     lv_timer_create(ui_timer_cb, 250, NULL);
@@ -1300,18 +1479,26 @@ void shelf_ui_open_app_index(int index)
 
 void shelf_ui_init(lv_display_t * disp)
 {
+#ifdef __GLIBC__
+    /* Keep transient full-screen buffers (snapshots, blur, image decode) on
+     * mmap/munmap so glibc never pins them inside the brk arena. */
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
     shelf_log("=== Shelf UI init: root=%s debug=%d display=%p",
               shelf_root(), shelf_debug_enabled() ? 1 : 0, (void *) disp);
     log_input_devices();
 
-    g_font_12 = load_font("/assets/fonts/ui.ttf", 12);
-    g_font_14 = load_font("/assets/fonts/ui.ttf", 14);
-    g_font_18 = load_font("/assets/fonts/ui.ttf", 18);
-    g_font_24 = load_font("/assets/fonts/ui.ttf", 24);
-    g_font_30 = load_font("/assets/fonts/ui.ttf", 30);
-    g_font_40 = load_font("/assets/fonts/ui.ttf", 40);
-    g_font_48 = load_font("/assets/fonts/ui.ttf", 48);
-    g_font_72 = load_font("/assets/fonts/ui.ttf", 72);
+    init_shared_font_mmap("/assets/fonts/ui.ttf");
+    g_font_12 = load_font("/assets/fonts/ui.ttf", 12, 192);
+    g_font_14 = load_font("/assets/fonts/ui.ttf", 14, 384);
+    g_font_18 = load_font("/assets/fonts/ui.ttf", 18, 224);
+    g_font_24 = load_font("/assets/fonts/ui.ttf", 24, 96);
+    g_font_30 = load_font("/assets/fonts/ui.ttf", 30, 64);
+    g_font_40 = load_font("/assets/fonts/ui.ttf", 40, 48);
+    g_font_48 = load_font("/assets/fonts/ui.ttf", 48, 48);
+    g_font_72 = load_font("/assets/fonts/ui.ttf", 72, 24);
+    shelf_theme_init();
 
     shelf_apps_scan();
     shelf_power_init();

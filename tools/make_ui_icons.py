@@ -80,10 +80,30 @@ ICONS = [
     "alarm_add",
     "create_new_folder",
     "more_vert",
+    "check",
+    "check_circle",
+    "add",
+    "refresh",
+    "timer",
+    "alarm",
+    "schedule",
+    "calculate",
+    "bluetooth_connected",
+    "wifi_off",
+    "volume_off",
+    "repeat",
+    "repeat_one",
+    "lyrics",
+    "info",
+    "keyboard_hide",
+    "sd_storage",
+    "equalizer",
+    "arrow_upward",
+    "backspace",
 ]
 
 FILLED = ["thumb_up", "wifi", "bluetooth", "notifications", "play_arrow", "pause",
-          "skip_previous", "skip_next"]
+          "skip_previous", "skip_next", "check_circle"]
 
 # Material Symbols variable axes: FILL, GRAD, opsz, wght.
 AXES_OUTLINED = (0.0, 0.0, 24.0, 400.0)

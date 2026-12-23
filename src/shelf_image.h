@@ -33,4 +33,10 @@ const char * shelf_image_format_name(shelf_image_fmt_t fmt);
 bool shelf_image_decode_fit(const char * path, int box_w, int box_h,
                             uint16_t ** pixels, int * out_w, int * out_h);
 
+/* Decodes, applies EXIF orientation, and center-crops (aspect-fill) to exact
+ * dst_w x dst_h RGB565 pixels with zero letterboxing. Ideal for Gallery mosaic
+ * thumbnails and square album art. out_w/out_h may be NULL. */
+bool shelf_image_decode_cover(const char * path, int dst_w, int dst_h,
+                              uint16_t ** pixels, int * out_w, int * out_h);
+
 #endif

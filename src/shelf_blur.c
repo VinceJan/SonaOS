@@ -37,14 +37,15 @@ static void box_blur_1d(const uint8_t * src, uint8_t * dst, int len, int stride,
         for (int i = 0; i < len; i++) dst[i * stride] = src[i * stride];
         return;
     }
-    int window = radius * 2 + 1;
+    const int window = radius * 2 + 1;
+    const uint32_t inv_win = (65536u + (uint32_t) window / 2u) / (uint32_t) window;
     int sum = 0;
     for (int i = -radius; i <= radius; i++) {
         int idx = i < 0 ? 0 : (i >= len ? len - 1 : i);
         sum += src[idx * stride];
     }
     for (int i = 0; i < len; i++) {
-        dst[i * stride] = (uint8_t) (sum / window);
+        dst[i * stride] = (uint8_t) (((uint32_t) sum * inv_win + 32768u) >> 16);
         int add = i + radius + 1;
         if (add >= len) add = len - 1;
         int rem = i - radius;
@@ -58,12 +59,28 @@ static bool blur_plane(uint8_t * plane, uint8_t * tmp, int w, int h, int radius,
     for (int p = 0; p < passes; p++) {
         for (int y = 0; y < h; y++)
             box_blur_1d(plane + (size_t) y * w, tmp + (size_t) y * w, w, 1, radius);
-        memcpy(plane, tmp, (size_t) w * h);
         for (int x = 0; x < w; x++)
-            box_blur_1d(plane + x, tmp + x, h, w, radius);
-        memcpy(plane, tmp, (size_t) w * h);
+            box_blur_1d(tmp + x, plane + x, h, w, radius);
     }
     return true;
+}
+
+static void apply_tone_plane(uint8_t * plane, size_t n, int darken_pct, int tint_val, int tint_pct)
+{
+    if (darken_pct <= 0 && tint_pct <= 0) return;
+    uint8_t lut[256];
+    for (int i = 0; i < 256; i++) {
+        int v = i;
+        if (darken_pct > 0)
+            v = (v * (100 - darken_pct) + 50) / 100;
+        if (tint_pct > 0)
+            v = (v * (100 - tint_pct) + tint_val * tint_pct + 50) / 100;
+        if (v < 0) v = 0;
+        else if (v > 255) v = 255;
+        lut[i] = (uint8_t) v;
+    }
+    for (size_t i = 0; i < n; i++)
+        plane[i] = lut[plane[i]];
 }
 
 uint16_t * shelf_blur_screen_rgb565(lv_obj_t * source, int out_w, int out_h,
@@ -136,12 +153,15 @@ uint16_t * shelf_blur_screen_rgb565(lv_obj_t * source, int out_w, int out_h,
             }
         }
         size_t off = (size_t) y * w;
+        uint32_t rows = (uint32_t) (sy1 - sy0);
         for (int x = 0; x < w; x++) {
-            uint32_t count = (uint32_t) (x1[x] - x0[x]) * (uint32_t) (sy1 - sy0);
+            uint32_t count = (uint32_t) (x1[x] - x0[x]) * rows;
             if (count == 0) count = 1;
-            r[off + x] = (uint8_t) ((uint64_t) acc_r[x] * 255u / ((uint64_t) count * 31u));
-            g[off + x] = (uint8_t) ((uint64_t) acc_g[x] * 255u / ((uint64_t) count * 63u));
-            b[off + x] = (uint8_t) ((uint64_t) acc_b[x] * 255u / ((uint64_t) count * 31u));
+            uint32_t rb_den = count * 31u;
+            uint32_t g_den = count * 63u;
+            r[off + x] = (uint8_t) ((acc_r[x] * 255u + rb_den / 2u) / rb_den);
+            g[off + x] = (uint8_t) ((acc_g[x] * 255u + g_den / 2u) / g_den);
+            b[off + x] = (uint8_t) ((acc_b[x] * 255u + rb_den / 2u) / rb_den);
         }
     }
     lv_draw_buf_destroy(snap);
@@ -150,41 +170,68 @@ uint16_t * shelf_blur_screen_rgb565(lv_obj_t * source, int out_w, int out_h,
     blur_plane(g, tmp, w, h, radius, passes);
     blur_plane(b, tmp, w, h, radius, passes);
 
+    /* Apply affine darken + tint on the 60x100 blurred planes BEFORE bilinear
+     * upsampling (mathematically equivalent, 64x fewer operations on MIPS32). */
+    apply_tone_plane(r, plane_bytes, darken_pct, (int) ((tint_rgb >> 16) & 0xff), tint_pct);
+    apply_tone_plane(g, plane_bytes, darken_pct, (int) ((tint_rgb >> 8) & 0xff), tint_pct);
+    apply_tone_plane(b, plane_bytes, darken_pct, (int) (tint_rgb & 0xff), tint_pct);
+
     uint16_t * out = (uint16_t *) malloc((size_t) out_w * (size_t) out_h * sizeof(uint16_t));
-    if (!out) {
+    uint16_t * x0_lut = (uint16_t *) malloc((size_t) out_w * sizeof(uint16_t));
+    uint16_t * x1_lut = (uint16_t *) malloc((size_t) out_w * sizeof(uint16_t));
+    uint16_t * fx_lut = (uint16_t *) malloc((size_t) out_w * sizeof(uint16_t));
+    if (!out || !x0_lut || !x1_lut || !fx_lut) {
+        free(out);
+        free(x0_lut);
+        free(x1_lut);
+        free(fx_lut);
         free(planes);
         return NULL;
     }
-    int tr = (int) ((tint_rgb >> 16) & 0xff);
-    int tg = (int) ((tint_rgb >> 8) & 0xff);
-    int tb = (int) (tint_rgb & 0xff);
+
+    /* Precompute horizontal bilinear LUT once (eliminates out_w*out_h 64-bit divides). */
+    for (int x = 0; x < out_w; x++) {
+        uint32_t x_fp = out_w > 1 ? (uint32_t) (((uint64_t) x * (uint32_t) (w - 1) << 8) / (uint32_t) (out_w - 1)) : 0;
+        uint16_t xv0 = (uint16_t) (x_fp >> 8);
+        x0_lut[x] = xv0;
+        x1_lut[x] = (uint16_t) (xv0 + 1 < w ? xv0 + 1 : xv0);
+        fx_lut[x] = (uint16_t) (x_fp & 0xffu);
+    }
+
     for (int y = 0; y < out_h; y++) {
-        uint32_t y_fp = out_h > 1 ? (uint32_t) (((uint64_t) y * (h - 1) << 16) / (out_h - 1)) : 0;
-        int y0 = (int) (y_fp >> 16);
+        uint32_t y_fp = out_h > 1 ? (uint32_t) (((uint64_t) y * (uint32_t) (h - 1) << 8) / (uint32_t) (out_h - 1)) : 0;
+        int y0 = (int) (y_fp >> 8);
         int y1 = y0 + 1 < h ? y0 + 1 : y0;
-        uint32_t fy = y_fp & 0xffffu;
+        uint32_t fy = y_fp & 0xffu;
+        uint32_t iy = 256u - fy;
+
+        const uint8_t * r0 = r + (size_t) y0 * w;
+        const uint8_t * r1 = r + (size_t) y1 * w;
+        const uint8_t * g0 = g + (size_t) y0 * w;
+        const uint8_t * g1 = g + (size_t) y1 * w;
+        const uint8_t * b0 = b + (size_t) y0 * w;
+        const uint8_t * b1 = b + (size_t) y1 * w;
         uint16_t * orow = out + (size_t) y * out_w;
+
         for (int x = 0; x < out_w; x++) {
-            uint32_t x_fp = out_w > 1 ? (uint32_t) (((uint64_t) x * (w - 1) << 16) / (out_w - 1)) : 0;
-            int x0v = (int) (x_fp >> 16);
-            int x1v = x0v + 1 < w ? x0v + 1 : x0v;
-            uint32_t fx = x_fp & 0xffffu;
-            int vals[3] = {0, 0, 0};
-            uint8_t * pl[3] = {r, g, b};
-            int targ[3] = {tr, tg, tb};
-            for (int c = 0; c < 3; c++) {
-                uint32_t top = ((uint32_t) pl[c][y0 * w + x0v] * (65536u - fx) +
-                                (uint32_t) pl[c][y0 * w + x1v] * fx) >> 16;
-                uint32_t bot = ((uint32_t) pl[c][y1 * w + x0v] * (65536u - fx) +
-                                (uint32_t) pl[c][y1 * w + x1v] * fx) >> 16;
-                int v = (int) ((top * (65536u - fy) + bot * fy) >> 16);
-                v = v * (100 - darken_pct) / 100;
-                v = (v * (100 - tint_pct) + targ[c] * tint_pct) / 100;
-                vals[c] = v;
-            }
-            orow[x] = pack565(vals[0], vals[1], vals[2], spatial_dither(x, y));
+            uint16_t xv0 = x0_lut[x];
+            uint16_t xv1 = x1_lut[x];
+            uint32_t fx = fx_lut[x];
+            uint32_t ix = 256u - fx;
+            uint32_t w00 = ix * iy;
+            uint32_t w10 = fx * iy;
+            uint32_t w01 = ix * fy;
+            uint32_t w11 = fx * fy;
+
+            int rv = (int) ((r0[xv0] * w00 + r0[xv1] * w10 + r1[xv0] * w01 + r1[xv1] * w11 + 32768u) >> 16);
+            int gv = (int) ((g0[xv0] * w00 + g0[xv1] * w10 + g1[xv0] * w01 + g1[xv1] * w11 + 32768u) >> 16);
+            int bv = (int) ((b0[xv0] * w00 + b0[xv1] * w10 + b1[xv0] * w01 + b1[xv1] * w11 + 32768u) >> 16);
+            orow[x] = pack565(rv, gv, bv, spatial_dither(x, y));
         }
     }
+    free(x0_lut);
+    free(x1_lut);
+    free(fx_lut);
     free(planes);
     return out;
 }

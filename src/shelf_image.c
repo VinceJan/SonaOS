@@ -446,23 +446,43 @@ static uint16_t * resample_fit(const uint8_t * src, int sw, int sh, int comp,
             if (ox1 <= ox0) ox1 = ox0 + 1;
             if (ox1 > ow) ox1 = ow;
             unsigned sum_r = 0, sum_g = 0, sum_b = 0, n = 0;
-            for (int oy = oy0; oy < oy1; oy += step_y) {
-                for (int ox = ox0; ox < ox1; ox += step_x) {
-                    int sx, sy;
-                    map_to_src(ox, oy, sw, sh, orient, &sx, &sy);
-                    if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) continue;
-                    const uint8_t * p = src + ((size_t) sy * (size_t) sw + (size_t) sx) * (size_t) comp;
-                    unsigned r = p[0], g = p[1], b = p[2];
-                    if (comp == 4) {
-                        unsigned a = p[3];
-                        r = (r * a + 11u * (255 - a)) / 255u;
-                        g = (g * a + 16u * (255 - a)) / 255u;
-                        b = (b * a + 24u * (255 - a)) / 255u;
+            if (orient == 1) {
+                for (int oy = oy0; oy < oy1; oy += step_y) {
+                    const uint8_t * row = src + (size_t) oy * (size_t) sw * (size_t) comp;
+                    for (int ox = ox0; ox < ox1; ox += step_x) {
+                        const uint8_t * p = row + (size_t) ox * (size_t) comp;
+                        unsigned r = p[0], g = p[1], b = p[2];
+                        if (comp == 4) {
+                            unsigned a = p[3];
+                            r = (r * a + 11u * (255u - a)) / 255u;
+                            g = (g * a + 16u * (255u - a)) / 255u;
+                            b = (b * a + 24u * (255u - a)) / 255u;
+                        }
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
+                        n++;
                     }
-                    sum_r += r;
-                    sum_g += g;
-                    sum_b += b;
-                    n++;
+                }
+            } else {
+                for (int oy = oy0; oy < oy1; oy += step_y) {
+                    for (int ox = ox0; ox < ox1; ox += step_x) {
+                        int sx, sy;
+                        map_to_src(ox, oy, sw, sh, orient, &sx, &sy);
+                        if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) continue;
+                        const uint8_t * p = src + ((size_t) sy * (size_t) sw + (size_t) sx) * (size_t) comp;
+                        unsigned r = p[0], g = p[1], b = p[2];
+                        if (comp == 4) {
+                            unsigned a = p[3];
+                            r = (r * a + 11u * (255u - a)) / 255u;
+                            g = (g * a + 16u * (255u - a)) / 255u;
+                            b = (b * a + 24u * (255u - a)) / 255u;
+                        }
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
+                        n++;
+                    }
                 }
             }
             if (n == 0) n = 1;
@@ -547,5 +567,160 @@ bool shelf_image_decode_fit(const char * path, int box_w, int box_h,
     else free(src);
     if (!out) return false;
     *pixels = out;
+    return true;
+}
+
+static uint16_t * resample_cover(const uint8_t * src, int sw, int sh, int comp,
+                                 int orient, int dst_w, int dst_h)
+{
+    int ow, oh;
+    oriented_dims(sw, sh, orient, &ow, &oh);
+    if (ow <= 0 || oh <= 0 || dst_w <= 0 || dst_h <= 0) return NULL;
+
+    /* Compute largest centered crop rectangle in oriented space matching dst_w:dst_h */
+    int crop_w, crop_h, crop_x, crop_y;
+    if ((int64_t) ow * dst_h >= (int64_t) oh * dst_w) {
+        crop_h = oh;
+        crop_w = (int) ((int64_t) oh * dst_w / dst_h);
+        if (crop_w < 1) crop_w = 1;
+        if (crop_w > ow) crop_w = ow;
+        crop_x = (ow - crop_w) / 2;
+        crop_y = 0;
+    } else {
+        crop_w = ow;
+        crop_h = (int) ((int64_t) ow * dst_h / dst_w);
+        if (crop_h < 1) crop_h = 1;
+        if (crop_h > oh) crop_h = oh;
+        crop_x = 0;
+        crop_y = (oh - crop_h) / 2;
+    }
+
+    uint16_t * out = (uint16_t *) malloc((size_t) dst_w * (size_t) dst_h * sizeof(uint16_t));
+    if (!out) return NULL;
+
+    int step_x = (crop_w / dst_w) / 6;
+    int step_y = (crop_h / dst_h) / 6;
+    if (step_x < 1) step_x = 1;
+    if (step_y < 1) step_y = 1;
+
+    for (int y = 0; y < dst_h; y++) {
+        int oy0 = crop_y + (int) ((int64_t) y * crop_h / dst_h);
+        int oy1 = crop_y + (int) ((int64_t) (y + 1) * crop_h / dst_h);
+        if (oy1 <= oy0) oy1 = oy0 + 1;
+        if (oy1 > crop_y + crop_h) oy1 = crop_y + crop_h;
+        for (int x = 0; x < dst_w; x++) {
+            int ox0 = crop_x + (int) ((int64_t) x * crop_w / dst_w);
+            int ox1 = crop_x + (int) ((int64_t) (x + 1) * crop_w / dst_w);
+            if (ox1 <= ox0) ox1 = ox0 + 1;
+            if (ox1 > crop_x + crop_w) ox1 = crop_x + crop_w;
+            unsigned sum_r = 0, sum_g = 0, sum_b = 0, n = 0;
+            if (orient == 1) {
+                for (int oy = oy0; oy < oy1; oy += step_y) {
+                    const uint8_t * row = src + (size_t) oy * (size_t) sw * (size_t) comp;
+                    for (int ox = ox0; ox < ox1; ox += step_x) {
+                        const uint8_t * p = row + (size_t) ox * (size_t) comp;
+                        unsigned r = p[0], g = p[1], b = p[2];
+                        if (comp == 4) {
+                            /* Composite transparent pixels onto Warm Stone #EAE7E1 */
+                            unsigned a = p[3];
+                            r = (r * a + 234u * (255u - a)) / 255u;
+                            g = (g * a + 231u * (255u - a)) / 255u;
+                            b = (b * a + 225u * (255u - a)) / 255u;
+                        }
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
+                        n++;
+                    }
+                }
+            } else {
+                for (int oy = oy0; oy < oy1; oy += step_y) {
+                    for (int ox = ox0; ox < ox1; ox += step_x) {
+                        int sx, sy;
+                        map_to_src(ox, oy, sw, sh, orient, &sx, &sy);
+                        if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) continue;
+                        const uint8_t * p = src + ((size_t) sy * (size_t) sw + (size_t) sx) * (size_t) comp;
+                        unsigned r = p[0], g = p[1], b = p[2];
+                        if (comp == 4) {
+                            /* Composite transparent pixels onto Warm Stone #EAE7E1 */
+                            unsigned a = p[3];
+                            r = (r * a + 234u * (255u - a)) / 255u;
+                            g = (g * a + 231u * (255u - a)) / 255u;
+                            b = (b * a + 225u * (255u - a)) / 255u;
+                        }
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
+                        n++;
+                    }
+                }
+            }
+            if (n == 0) n = 1;
+            unsigned r8 = sum_r / n, g8 = sum_g / n, b8 = sum_b / n;
+            out[(size_t) y * (size_t) dst_w + (size_t) x] =
+                (uint16_t) (((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3));
+        }
+    }
+    return out;
+}
+
+bool shelf_image_decode_cover(const char * path, int dst_w, int dst_h,
+                              uint16_t ** pixels, int * out_w, int * out_h)
+{
+    if (pixels) *pixels = NULL;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!pixels || dst_w <= 0 || dst_h <= 0) return false;
+
+    shelf_image_info_t info;
+    if (!shelf_image_probe(path, &info) || !info.supported) return false;
+
+    /* For wide/tall JPEGs, compute decode box so the shorter oriented axis
+     * still has enough resolution after TJpgDec power-of-two downscaling. */
+    int dec_w = dst_w;
+    int dec_h = dst_h;
+    if (info.width > 0 && info.height > 0) {
+        int ow, oh;
+        int orient = info.orientation >= 1 && info.orientation <= 8 ? info.orientation : 1;
+        oriented_dims(info.width, info.height, orient, &ow, &oh);
+        if ((int64_t) ow * dst_h > (int64_t) oh * dst_w && oh > 0) {
+            int need_w = (int) ((int64_t) ow * dst_h / oh);
+            if (need_w > dec_w) dec_w = need_w;
+        } else if (ow > 0) {
+            int need_h = (int) ((int64_t) oh * dst_w / ow);
+            if (need_h > dec_h) dec_h = need_h;
+        }
+        if (dec_w > 1024) dec_w = 1024;
+        if (dec_h > 1024) dec_h = 1024;
+    }
+
+    uint8_t * src = NULL;
+    int sw = 0, sh = 0, comp = 3;
+    bool ok = false;
+    lv_draw_buf_t * png_buf = NULL;
+    if (info.format == SHELF_IMAGE_FMT_JPEG) {
+        ok = decode_jpeg_rgb(path, dec_w, dec_h, &src, &sw, &sh);
+        comp = 3;
+    } else if (info.format == SHELF_IMAGE_FMT_PNG) {
+        ok = decode_png_rgb(path, &info, &src, &sw, &sh, &comp, &png_buf);
+    } else if (info.format == SHELF_IMAGE_FMT_BMP) {
+        ok = decode_bmp_rgb(path, &src, &sw, &sh);
+        comp = 3;
+    }
+    if (!ok || !src) {
+        if (png_buf) lv_draw_buf_destroy(png_buf);
+        else free(src);
+        return false;
+    }
+
+    int orient = info.orientation >= 1 && info.orientation <= 8 ? info.orientation : 1;
+    uint16_t * out = resample_cover(src, sw, sh, comp, orient, dst_w, dst_h);
+    if (png_buf) lv_draw_buf_destroy(png_buf);
+    else free(src);
+    if (!out) return false;
+
+    *pixels = out;
+    if (out_w) *out_w = dst_w;
+    if (out_h) *out_h = dst_h;
     return true;
 }

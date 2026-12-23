@@ -11,6 +11,12 @@
 #include <unistd.h>
 
 static unsigned g_post_seq;
+static uint32_t g_notify_seq;
+
+uint32_t shelf_notify_seq(void)
+{
+    return g_notify_seq;
+}
 
 static bool valid_app_id(const char * id)
 {
@@ -161,6 +167,7 @@ bool shelf_notify_post(const char * app_id, const char * key,
     cJSON_AddNumberToObject(root, "timestamp", (double) ts);
     bool ok = write_notification_file(path, root);
     cJSON_Delete(root);
+    if (ok) g_notify_seq++;
     return ok;
 }
 
@@ -172,7 +179,9 @@ bool shelf_notify_cancel(const char * app_id, const char * key)
     if (n < 0 || (size_t) n >= sizeof(file)) return false;
     char path[640];
     if (!notification_path(file, path, sizeof(path))) return false;
-    return unlink(path) == 0;
+    bool ok = unlink(path) == 0;
+    if (ok) g_notify_seq++;
+    return ok;
 }
 
 bool shelf_notify_cancel_all(const char * app_id)
@@ -196,6 +205,7 @@ bool shelf_notify_cancel_all(const char * app_id)
             any = true;
     }
     closedir(d);
+    if (any) g_notify_seq++;
     return any;
 }
 
@@ -280,7 +290,9 @@ bool shelf_notify_dismiss(const char * file)
 {
     char path[640];
     if (!notification_path(file, path, sizeof(path))) return false;
-    return unlink(path) == 0;
+    bool ok = unlink(path) == 0;
+    if (ok) g_notify_seq++;
+    return ok;
 }
 
 void shelf_notify_clear_all(void)
@@ -299,4 +311,5 @@ void shelf_notify_clear_all(void)
             unlink(path);
     }
     closedir(d);
+    g_notify_seq++;
 }

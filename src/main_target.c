@@ -92,8 +92,10 @@ int main(void)
     shelf_ui_init(disp);
 
     for (;;) {
-        lv_timer_handler();
-        usleep(2000);
+        uint32_t wait_ms = lv_timer_handler();
+        if (wait_ms < 2) wait_ms = 2;
+        else if (wait_ms > 16) wait_ms = 16;
+        usleep(wait_ms * 1000u);
     }
     return 0;
 }

@@ -16,8 +16,6 @@ static void icon_source(const char * name, char * path, size_t path_size,
 {
     icon_file_path(name, path, path_size);
     snprintf(source, source_size, "S:%s", path);
-    if (access(path, R_OK) != 0)
-        shelf_log("icon: missing asset %s", name ? name : "(null)");
 }
 
 lv_obj_t * shelf_icon_create(lv_obj_t * parent, const char * name, int x, int y,
@@ -42,5 +40,10 @@ void shelf_icon_set(lv_obj_t * image, const char * name)
     char path[640];
     char source[672];
     icon_source(name, path, sizeof(path), source, sizeof(source));
+    const void * cur = lv_image_get_src(image);
+    if (cur && lv_image_src_get_type(cur) == LV_IMAGE_SRC_FILE &&
+        strcmp((const char *) cur, source) == 0) {
+        return;
+    }
     lv_image_set_src(image, source);
 }

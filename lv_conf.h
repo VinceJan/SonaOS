@@ -131,13 +131,11 @@
 #define LV_USE_TINY_TTF 1
 #if LV_USE_TINY_TTF
   #define LV_TINY_TTF_FILE_SUPPORT 1
-  /* 9.5 moved tiny_ttf from one global 128-entry glyph cache to a per-font
-   * cache of this many entries. 128 thrashes as soon as Settings > Display
-   * > Font loads a custom SD-card .ttf (several sizes share distinct glyph
-   * working sets on a scrolling list). 512 still fits comfortably in this
-   * device's ~19MB available RAM -- see the Makefile's runtime-fixes
-   * comment. */
-  #define LV_TINY_TTF_CACHE_GLYPH_CNT 512
+  /* Default fallback cache size; Shelf's UI fonts pass per-size tuned budgets
+   * via lv_tiny_ttf_create_data_ex() over a single shared mmap() of ui.ttf. */
+  #define LV_TINY_TTF_CACHE_GLYPH_CNT 128
+  /* ui.ttf has no legacy 'kern' table, so skip allocating 8 unused kerning caches. */
+  #define LV_TINY_TTF_CACHE_KERNING_CNT 0
 #endif
 
 /* Real UI assets (theme2 PNGs from the stock firmware) are loaded from
@@ -168,16 +166,55 @@
  * so keep this modest -- just enough to hold what's on screen at once (the
  * drawer's background plus its handful of small icon PNGs), not a
  * everything-ever-shown cache. */
-#define LV_CACHE_DEF_SIZE (2 * 1024 * 1024)
+#define LV_CACHE_DEF_SIZE (1024 * 1024)
 
 /* Image headers (width, height, format and the decoder that read them) of file
- * images, keyed by path. Without it every lv_image_set_src(path) opens the
- * file and runs the decoders' header probes again, and the list rows set a
- * file image (row icons, quality badges, the placeholder's source) every time
- * they are bound. The cost is the path string and a ~40 byte header per entry,
- * so 32 entries are about 4 KiB; the decoded pixels are still cached by
- * LV_CACHE_DEF_SIZE above, not here. */
-#define LV_IMAGE_HEADER_CACHE_DEF_CNT 32
+ * images, keyed by path. All ~108 UI/app icon headers fit in 96 slots (~4 KiB),
+ * avoiding repeated file open + PNG header probes across screen switches. */
+#define LV_IMAGE_HEADER_CACHE_DEF_CNT 96
+
+/* Cache anti-aliased quarter-circle masks for common card/pill radii (~1 KiB). */
+#define LV_DRAW_SW_CIRCLE_CACHE_SIZE 8
+
+/* Cap transient alpha-layer buffer memory safely for 64MB RAM hardware. */
+#define LV_DRAW_LAYER_MAX_MEMORY (512 * 1024)
+
+/* Trim unused SW color formats and complex gradients to cut binary .text loaded
+ * into HiBy R1's 64MB RAM while keeping RGB565, RGB565A8 (needed by LVGL 9.5
+ * software scaling/transform of RGB565 covers), ARGB8888, XRGB8888, RGB888, A8. */
+#define LV_DRAW_SW_SUPPORT_RGB565_SWAPPED       0
+#define LV_DRAW_SW_SUPPORT_RGB565A8             1
+#define LV_DRAW_SW_SUPPORT_ARGB8888_PREMULTIPLIED 0
+#define LV_DRAW_SW_SUPPORT_L8                   0
+#define LV_DRAW_SW_SUPPORT_AL88                 0
+#define LV_DRAW_SW_SUPPORT_I1                   0
+#define LV_USE_DRAW_SW_COMPLEX_GRADIENTS        0
+
+/* Trim unused LVGL widgets & layouts to reduce binary RAM footprint. */
+#define LV_USE_GRID         0
+#define LV_USE_ANIMIMG      0
+#define LV_USE_ARCLABEL     0
+#define LV_USE_CALENDAR     0
+#define LV_USE_CANVAS       0
+#define LV_USE_CHART        0
+#define LV_USE_CHECKBOX     0
+#define LV_USE_DROPDOWN     0
+#define LV_USE_IMAGEBUTTON  0
+#define LV_USE_LED          0
+#define LV_USE_LIST         0
+#define LV_USE_MENU         0
+#define LV_USE_MSGBOX       0
+#define LV_USE_SCALE        0
+#define LV_USE_SPAN         0
+#define LV_USE_SPINBOX      0
+#define LV_USE_SPINNER      0
+#define LV_USE_SWITCH       0
+#define LV_USE_TABLE        0
+#define LV_USE_TABVIEW      0
+#define LV_USE_WIN          0
+#define LV_USE_MONKEY       0
+#define LV_USE_SYSMON       0
+#define LV_USE_PROFILER     0
 
 /* Loads a file .bin image whole (into the LV_CACHE_DEF_SIZE cache) instead of
  * reading it a line at a time. The software renderer cannot scale or rotate a
@@ -217,7 +254,7 @@
  * docs/reference/PLAYER_LAYOUTS.md). The vendored sources read this macro themselves,
  * LVGL 9.5's own headers ignore it. The observer (subjects) is on by
  * default in 9.5; the XML engine requires it. */
-#define LV_USE_OBJ_NAME 1
+#define LV_USE_OBJ_NAME 0
 #define LV_USE_XML 0
 
 /* Platform-specific driver settings */

@@ -1,14 +1,18 @@
-/* Pull-down quick control drawer with a Gaussian-blurred backdrop.
+/* Pull-down quick control & notification center with a Warm Frosted Alabaster
+ * blurred backdrop ("Tactile Acoustic Material" design system).
  *
  * The backdrop is a downsampled, multi-pass box-blurred snapshot of the active
- * screen (a separable box blur is used as a fast Gaussian approximation). The
- * drawer panel is translucent so the blurred content remains visible behind
- * the tiles and sliders. Tiles/sliders drive shelf-audiod and shelf-musicd
- * through their normal runtime interfaces. */
+ * screen blended cleanly toward #F5F3EE with spatial dithering. Both the blur
+ * buffer and the mini-card album cover buffer are freed immediately when the
+ * drawer closes to stay well within the 64 MB RAM budget. */
 #include "shelf_drawer.h"
 #include "shelf_blur.h"
+#include "shelf_theme.h"
+#include "shelf_ui_kit.h"
 #include "shelf_audio.h"
 #include "shelf_audioc.h"
+#include "shelf_cover.h"
+#include "shelf_image.h"
 #include "shelf_eq.h"
 #include "shelf_power.h"
 #include "shelf_notify.h"
@@ -23,19 +27,49 @@
 #include <string.h>
 #include <unistd.h>
 
-#define PANEL_X 16
-#define PANEL_Y 14
-#define PANEL_W 448
-#define PANEL_H 672
-#define TABS_Y 56
-#define TABS_H 48
+#define PANEL_X         16
+#define PANEL_Y         14
+#define PANEL_W         448
+#define PANEL_H         636
+#define INNER_X         16
+#define INNER_W         416
 
-#define TILE_W 92
-#define TILE_H 96
-#define TILE_X0 20
-#define TILE_Y0 106
-#define TILE_COL_PITCH 105
-#define TILE_ROW_PITCH 106
+#define GRAB_Y          12
+#define HEADER_Y        28
+#define HEADER_H        48
+
+#define TILE_W          98
+#define TILE_H          96
+#define TILE_GAP_X      8
+#define TILE_GAP_Y      10
+#define TILE_X0         INNER_X
+#define TILE_Y0         92
+#define TILE_COL_PITCH  (TILE_W + TILE_GAP_X)
+#define TILE_ROW_PITCH  (TILE_H + TILE_GAP_Y)
+
+#define SLIDER_H        52
+#define SLIDER_VOL_Y    310
+#define SLIDER_BRI_Y    374
+
+#define MUSIC_CARD_Y    442
+#define MUSIC_CARD_H    152
+#define COVER_SIDE      56
+
+#define HINT_Y          606
+
+#define NOTIFY_PAGE_Y   88
+#define NOTIFY_PAGE_H   512
+
+#define BLUR_TINT_RGB   0xF5F3EEu
+#define BLUR_TINT_PCT   76
+
+/* Accent tile border and pressed tints */
+#define TILE_AUDIO_BORDER   0xF0C6BAu
+#define TILE_AUDIO_PRESSED  0xF5D6CEu
+#define TILE_TEAL_BORDER    0xB6DCD5u
+#define TILE_TEAL_PRESSED   0xCEEAE4u
+#define TILE_ICON_INACTIVE  0x5C5852u
+#define TILE_LABEL_INACTIVE 0x1E1D1Bu
 
 enum {
     TILE_EQ = 0,
@@ -55,15 +89,34 @@ typedef struct {
     lv_obj_t * icon;
     lv_obj_t * title;
     lv_obj_t * state;
-    uint32_t accent;
+    bool       is_teal;
+    bool       active;
+    bool       visual_inited;
+    bool       muted;
+    char       last_state[24];
 } drawer_tile_t;
 
 typedef struct {
-    int kind;
+    int        kind;
     lv_obj_t * row;
     lv_obj_t * slider;
+    lv_obj_t * icon;
+    lv_obj_t * title;
     lv_obj_t * value;
+    int        last_val;
+    int        last_contrast_bucket;
 } drawer_slider_t;
+
+static struct {
+    bool       initialized;
+    lv_style_t panel;
+    lv_style_t tile_active_audio;
+    lv_style_t tile_pressed_audio;
+    lv_style_t tile_active_teal;
+    lv_style_t tile_pressed_teal;
+    lv_style_t conn_active_teal;
+    lv_style_t conn_pressed_teal;
+} g_drawer_styles;
 
 static shelf_drawer_open_app_cb g_open_app;
 static bool g_open;
@@ -72,18 +125,26 @@ static lv_obj_t * g_bg_img;
 static lv_obj_t * g_scrim;
 static lv_obj_t * g_panel;
 static lv_obj_t * g_hint;
+static lv_obj_t * g_music_card;
+static lv_obj_t * g_music_cover_box;
+static lv_obj_t * g_music_cover_icon;
+static lv_obj_t * g_music_cover_img;
 static lv_obj_t * g_music_title;
 static lv_obj_t * g_music_sub;
 static lv_obj_t * g_play_icon;
-static lv_obj_t * g_music_card;
 static lv_obj_t * g_wifi_btn;
 static lv_obj_t * g_wifi_icon;
+static bool g_wifi_active;
+static int g_wifi_vis_state = -1;
 static lv_obj_t * g_bt_btn;
 static lv_obj_t * g_bt_icon;
-static lv_obj_t * g_tab_control;
-static lv_obj_t * g_tab_notify;
-static lv_obj_t * g_tab_control_label;
-static lv_obj_t * g_tab_notify_label;
+static bool g_bt_active;
+static int g_bt_vis_state = -1;
+static int g_last_notify_cnt = -1;
+static char g_last_music_title[256];
+static char g_last_music_sub[224];
+static int g_last_music_playing = -1;
+static shelf_seg_tabs_t g_tabs;
 static lv_obj_t * g_notify_page;
 static lv_obj_t * g_notify_list;
 static lv_obj_t * g_notify_count;
@@ -92,10 +153,14 @@ static drawer_tile_t g_tiles[TILE_COUNT];
 static drawer_slider_t g_sliders[2];
 static lv_image_dsc_t g_blur_dsc;
 static uint16_t * g_blur_pixels;
+static lv_image_dsc_t g_cover_dsc;
+static uint16_t * g_cover_pixels;
+static char g_cover_path[SHELF_AUDIO_PATH_LEN];
+static bool g_cover_attempted;
 static bool g_syncing;
 static uint32_t g_last_refresh;
 
-static void drawer_show_tab(int tab);
+static void drawer_show_tab(int tab, bool animate_tabs);
 static void drawer_build_notify_page(void);
 
 static const char * const tile_titles[TILE_COUNT] = {
@@ -106,29 +171,69 @@ static const char * const tile_icons[TILE_COUNT] = {
     "graphic_eq", "gradient", "waves", "surround_sound",
     "swap_horiz", "self_improvement", "spatial_audio", "speaker",
 };
-static const uint32_t tile_accents[TILE_COUNT] = {
-    0x3B82F6, 0x2BB3A3, 0xF59E0B, 0x8B5CF6,
-    0xEC4899, 0x10B981, 0x06B6D4, 0x64748B,
-};
 
-static lv_obj_t * ui_obj(lv_obj_t * parent, int x, int y, int w, int h)
+static void init_drawer_styles(void)
 {
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
-}
+    if (!g_shelf_styles.initialized) shelf_theme_init();
+    if (g_drawer_styles.initialized) return;
 
-static void set_font(lv_obj_t * label, lv_font_t * font)
-{
-    if (font) lv_obj_set_style_text_font(label, font, 0);
-}
+    lv_style_init(&g_drawer_styles.panel);
+    lv_style_set_bg_color(&g_drawer_styles.panel, lv_color_hex(SHELF_COL_CANVAS));
+    lv_style_set_bg_opa(&g_drawer_styles.panel, 248);
+    lv_style_set_radius(&g_drawer_styles.panel, SHELF_RAD_XXL);
+    lv_style_set_border_width(&g_drawer_styles.panel, 1);
+    lv_style_set_border_color(&g_drawer_styles.panel, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE));
+    lv_style_set_border_opa(&g_drawer_styles.panel, LV_OPA_COVER);
+    lv_style_set_shadow_width(&g_drawer_styles.panel, 0);
+    lv_style_set_outline_width(&g_drawer_styles.panel, 0);
+    lv_style_set_pad_all(&g_drawer_styles.panel, 0);
 
-static void anim_y_cb(void * var, int32_t v)
-{
-    lv_obj_set_y((lv_obj_t *) var, v);
+    lv_style_init(&g_drawer_styles.tile_active_audio);
+    lv_style_set_bg_color(&g_drawer_styles.tile_active_audio,
+                          lv_color_hex(SHELF_COL_PRIMARY_CONTAINER));
+    lv_style_set_bg_opa(&g_drawer_styles.tile_active_audio, LV_OPA_COVER);
+    lv_style_set_radius(&g_drawer_styles.tile_active_audio, SHELF_RAD_LG);
+    lv_style_set_border_width(&g_drawer_styles.tile_active_audio, 1);
+    lv_style_set_border_color(&g_drawer_styles.tile_active_audio,
+                              lv_color_hex(TILE_AUDIO_BORDER));
+    lv_style_set_border_opa(&g_drawer_styles.tile_active_audio, LV_OPA_COVER);
+
+    lv_style_init(&g_drawer_styles.tile_pressed_audio);
+    lv_style_set_bg_color(&g_drawer_styles.tile_pressed_audio,
+                          lv_color_hex(TILE_AUDIO_PRESSED));
+    lv_style_set_bg_opa(&g_drawer_styles.tile_pressed_audio, LV_OPA_COVER);
+
+    lv_style_init(&g_drawer_styles.tile_active_teal);
+    lv_style_set_bg_color(&g_drawer_styles.tile_active_teal,
+                          lv_color_hex(SHELF_COL_SECONDARY_CONTAINER));
+    lv_style_set_bg_opa(&g_drawer_styles.tile_active_teal, LV_OPA_COVER);
+    lv_style_set_radius(&g_drawer_styles.tile_active_teal, SHELF_RAD_LG);
+    lv_style_set_border_width(&g_drawer_styles.tile_active_teal, 1);
+    lv_style_set_border_color(&g_drawer_styles.tile_active_teal,
+                              lv_color_hex(TILE_TEAL_BORDER));
+    lv_style_set_border_opa(&g_drawer_styles.tile_active_teal, LV_OPA_COVER);
+
+    lv_style_init(&g_drawer_styles.tile_pressed_teal);
+    lv_style_set_bg_color(&g_drawer_styles.tile_pressed_teal,
+                          lv_color_hex(TILE_TEAL_PRESSED));
+    lv_style_set_bg_opa(&g_drawer_styles.tile_pressed_teal, LV_OPA_COVER);
+
+    lv_style_init(&g_drawer_styles.conn_active_teal);
+    lv_style_set_bg_color(&g_drawer_styles.conn_active_teal,
+                          lv_color_hex(SHELF_COL_SECONDARY_CONTAINER));
+    lv_style_set_bg_opa(&g_drawer_styles.conn_active_teal, LV_OPA_COVER);
+    lv_style_set_radius(&g_drawer_styles.conn_active_teal, 24);
+    lv_style_set_border_width(&g_drawer_styles.conn_active_teal, 1);
+    lv_style_set_border_color(&g_drawer_styles.conn_active_teal,
+                              lv_color_hex(TILE_TEAL_BORDER));
+    lv_style_set_border_opa(&g_drawer_styles.conn_active_teal, LV_OPA_COVER);
+
+    lv_style_init(&g_drawer_styles.conn_pressed_teal);
+    lv_style_set_bg_color(&g_drawer_styles.conn_pressed_teal,
+                          lv_color_hex(TILE_TEAL_PRESSED));
+    lv_style_set_bg_opa(&g_drawer_styles.conn_pressed_teal, LV_OPA_COVER);
+
+    g_drawer_styles.initialized = true;
 }
 
 static void drawer_free_blur(void)
@@ -145,9 +250,10 @@ static void drawer_build_blur(void)
     drawer_free_blur();
     if (!g_bg_img) return;
     uint16_t * px = shelf_blur_screen_rgb565(lv_screen_active(), SHELF_W, SHELF_H,
-                                             8, 3, 38, 0x0B1526, 22);
+                                             8, 3, 0, BLUR_TINT_RGB, BLUR_TINT_PCT);
     if (!px) {
         lv_obj_add_flag(g_bg_img, LV_OBJ_FLAG_HIDDEN);
+        if (g_scrim) lv_obj_set_style_bg_opa(g_scrim, 238, 0);
         return;
     }
     g_blur_pixels = px;
@@ -161,21 +267,214 @@ static void drawer_build_blur(void)
     g_blur_dsc.data = (const uint8_t *) px;
     lv_image_set_src(g_bg_img, &g_blur_dsc);
     lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_HIDDEN);
+    if (g_scrim) lv_obj_set_style_bg_opa(g_scrim, 28, 0);
 }
 
-static void conn_button_state(lv_obj_t * box, lv_obj_t * icon, bool on, bool busy)
+static void drawer_free_cover(void)
+{
+    g_cover_path[0] = '\0';
+    g_cover_attempted = false;
+    if (g_music_cover_img) {
+        lv_image_set_src(g_music_cover_img, NULL);
+        lv_obj_add_flag(g_music_cover_img, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_music_cover_icon) {
+        lv_obj_remove_flag(g_music_cover_icon, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_image_cache_drop(&g_cover_dsc);
+    free(g_cover_pixels);
+    g_cover_pixels = NULL;
+    memset(&g_cover_dsc, 0, sizeof(g_cover_dsc));
+}
+
+static bool find_sidecar_cover(const char * track_path, char * out, size_t cap)
+{
+    if (!track_path || !track_path[0] || !out || cap == 0) return false;
+    out[0] = '\0';
+    char dir[SHELF_AUDIO_PATH_LEN];
+    const char * slash = strrchr(track_path, '/');
+    if (slash) {
+        size_t n = (size_t) (slash - track_path);
+        if (n >= sizeof(dir)) n = sizeof(dir) - 1;
+        memcpy(dir, track_path, n);
+        dir[n] = '\0';
+    } else {
+        snprintf(dir, sizeof(dir), ".");
+    }
+    static const char * const names[] = {
+        "cover.jpg", "cover.jpeg", "cover.png",
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "album.jpg", "album.png", "front.jpg", "front.png",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char full[820];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, names[i]) >= (int) sizeof(full))
+            continue;
+        if (access(full, R_OK) == 0) {
+            snprintf(out, cap, "%s", full);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void drawer_sync_cover(const char * track_path)
+{
+    if (!g_music_cover_img || !g_music_cover_icon) return;
+    if (!track_path || !track_path[0]) {
+        if (g_cover_pixels || g_cover_attempted) drawer_free_cover();
+        return;
+    }
+    if (g_cover_attempted && strcmp(g_cover_path, track_path) == 0) return;
+
+    drawer_free_cover();
+    snprintf(g_cover_path, sizeof(g_cover_path), "%s", track_path);
+    g_cover_attempted = true;
+
+    uint16_t * px = NULL;
+    uint8_t * src = NULL;
+    size_t src_size = 0;
+    bool is_jpeg = false;
+
+    if (shelf_cover_load_source(track_path, &src, &src_size, &is_jpeg)) {
+        if (is_jpeg) {
+            px = (uint16_t *) malloc((size_t) COVER_SIDE * COVER_SIDE * sizeof(uint16_t));
+            if (px && !shelf_cover_decode_jpeg_mem(src, src_size, COVER_SIDE, px)) {
+                free(px);
+                px = NULL;
+            }
+        }
+        free(src);
+    }
+
+    if (!px) {
+        char sidecar[820];
+        if (find_sidecar_cover(track_path, sidecar, sizeof(sidecar))) {
+            shelf_image_decode_cover(sidecar, COVER_SIDE, COVER_SIDE, &px, NULL, NULL);
+        }
+    }
+
+    if (!px) return;
+
+    g_cover_pixels = px;
+    memset(&g_cover_dsc, 0, sizeof(g_cover_dsc));
+    g_cover_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    g_cover_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    g_cover_dsc.header.w = COVER_SIDE;
+    g_cover_dsc.header.h = COVER_SIDE;
+    g_cover_dsc.header.stride = COVER_SIDE * 2;
+    g_cover_dsc.data_size = COVER_SIDE * COVER_SIDE * 2;
+    g_cover_dsc.data = (const uint8_t *) px;
+
+    lv_image_set_src(g_music_cover_img, &g_cover_dsc);
+    lv_obj_remove_flag(g_music_cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(g_music_cover_icon, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void conn_button_state(lv_obj_t * box, lv_obj_t * icon, bool * prev_active,
+                              int * prev_vis, bool on, bool busy)
 {
     if (!box || !icon) return;
-    lv_obj_set_style_bg_color(box, on ? lv_color_hex(0x2F7CF6) : lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(box, on ? 220 : 12, 0);
-    lv_obj_set_style_opa(icon, busy ? 120 : (on ? 255 : 170), 0);
+    int vis = (on ? 2 : 0) | (busy ? 1 : 0);
+    if (prev_vis && *prev_vis == vis) return;
+    if (prev_vis) *prev_vis = vis;
+    if (!prev_active || *prev_active != on) {
+        if (on) {
+            lv_obj_remove_style(box, &g_shelf_styles.btn_icon_circle, 0);
+            lv_obj_remove_style(box, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+            lv_obj_add_style(box, &g_drawer_styles.conn_active_teal, 0);
+            lv_obj_add_style(box, &g_drawer_styles.conn_pressed_teal, LV_STATE_PRESSED);
+        } else {
+            lv_obj_remove_style(box, &g_drawer_styles.conn_active_teal, 0);
+            lv_obj_remove_style(box, &g_drawer_styles.conn_pressed_teal, LV_STATE_PRESSED);
+            lv_obj_add_style(box, &g_shelf_styles.btn_icon_circle, 0);
+            lv_obj_add_style(box, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        }
+        if (prev_active) *prev_active = on;
+    }
+    uint32_t col = on ? SHELF_COL_SECONDARY : SHELF_COL_ON_SURFACE_VARIANT;
+    lv_obj_set_style_image_recolor(icon, lv_color_hex(col), 0);
+    lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(icon, busy ? 120 : LV_OPA_COVER, 0);
+}
+
+static void apply_tile_visual(drawer_tile_t * tile, bool on, bool muted)
+{
+    if (!tile || !tile->box) return;
+    if (tile->visual_inited && tile->active == on && tile->muted == muted) return;
+    tile->visual_inited = true;
+    tile->muted = muted;
+    if (tile->active != on) {
+        if (on) {
+            lv_obj_remove_style(tile->box, &g_shelf_styles.card_md, 0);
+            lv_obj_remove_style(tile->box, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+            lv_obj_add_style(tile->box,
+                             tile->is_teal ? &g_drawer_styles.tile_active_teal
+                                           : &g_drawer_styles.tile_active_audio, 0);
+            lv_obj_add_style(tile->box,
+                             tile->is_teal ? &g_drawer_styles.tile_pressed_teal
+                                           : &g_drawer_styles.tile_pressed_audio,
+                             LV_STATE_PRESSED);
+        } else {
+            lv_obj_remove_style(tile->box, &g_drawer_styles.tile_active_audio, 0);
+            lv_obj_remove_style(tile->box, &g_drawer_styles.tile_pressed_audio, LV_STATE_PRESSED);
+            lv_obj_remove_style(tile->box, &g_drawer_styles.tile_active_teal, 0);
+            lv_obj_remove_style(tile->box, &g_drawer_styles.tile_pressed_teal, LV_STATE_PRESSED);
+            lv_obj_add_style(tile->box, &g_shelf_styles.card_md, 0);
+            lv_obj_add_style(tile->box, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        }
+        tile->active = on;
+    }
+
+    uint32_t badge_bg = on ? SHELF_COL_SURFACE_CARD : SHELF_COL_SURFACE_LOW;
+    uint32_t icon_fg = on ? (tile->is_teal ? SHELF_COL_SECONDARY : SHELF_COL_PRIMARY)
+                          : (muted ? SHELF_COL_ON_SURFACE_MUTED : TILE_ICON_INACTIVE);
+    uint32_t title_fg = on ? (tile->is_teal ? SHELF_COL_ON_SECONDARY_CONT : SHELF_COL_ON_PRIMARY_CONTAINER)
+                           : (muted ? SHELF_COL_ON_SURFACE_VARIANT : TILE_LABEL_INACTIVE);
+    uint32_t state_fg = on ? (tile->is_teal ? SHELF_COL_SECONDARY : SHELF_COL_PRIMARY)
+                           : SHELF_COL_ON_SURFACE_MUTED;
+
+    if (tile->glyph_box)
+        lv_obj_set_style_bg_color(tile->glyph_box, lv_color_hex(badge_bg), 0);
+    if (tile->icon) {
+        lv_obj_set_style_image_recolor(tile->icon, lv_color_hex(icon_fg), 0);
+        lv_obj_set_style_image_recolor_opa(tile->icon, LV_OPA_COVER, 0);
+    }
+    if (tile->title)
+        lv_obj_set_style_text_color(tile->title, lv_color_hex(title_fg), 0);
+    if (tile->state)
+        lv_obj_set_style_text_color(tile->state, lv_color_hex(state_fg), 0);
+}
+
+static void update_slider_contrast(drawer_slider_t * s, int v)
+{
+    if (!s) return;
+    int bucket = (v >= 14 ? 1 : 0) | (v >= 32 ? 2 : 0) | (v >= 85 ? 4 : 0);
+    if (bucket == s->last_contrast_bucket) return;
+    s->last_contrast_bucket = bucket;
+    if (s->icon) {
+        uint32_t col = (v >= 14) ? SHELF_COL_ON_PRIMARY : SHELF_COL_ON_SURFACE_VARIANT;
+        lv_obj_set_style_image_recolor(s->icon, lv_color_hex(col), 0);
+        lv_obj_set_style_image_recolor_opa(s->icon, LV_OPA_COVER, 0);
+    }
+    if (s->title) {
+        uint32_t col = (v >= 32) ? SHELF_COL_ON_PRIMARY : SHELF_COL_ON_SURFACE;
+        lv_obj_set_style_text_color(s->title, lv_color_hex(col), 0);
+    }
+    if (s->value) {
+        uint32_t col = (v >= 85) ? SHELF_COL_ON_PRIMARY : SHELF_COL_ON_SURFACE;
+        lv_obj_set_style_text_color(s->value, lv_color_hex(col), 0);
+    }
 }
 
 static void update_notify_count(void)
 {
     if (!g_notify_count) return;
+    int cnt = shelf_notify_ui_count();
+    if (cnt == g_last_notify_cnt) return;
+    g_last_notify_cnt = cnt;
     char buf[32];
-    snprintf(buf, sizeof(buf), "%d 条通知", shelf_notify_ui_count());
+    snprintf(buf, sizeof(buf), "%d 条通知", cnt);
     lv_label_set_text(g_notify_count, buf);
 }
 
@@ -191,57 +490,72 @@ static void refresh_states(void)
     bool tone_on = st.tone_mode == SHELF_TONE_PEQ ? st.peq_enabled :
                    st.tone_mode == SHELF_TONE_MSEB ? st.mseb_enabled : st.eq_enabled;
     on[TILE_EQ] = tone_on;
-    snprintf(state_text[TILE_EQ], sizeof(state_text[TILE_EQ]), tone_on ? "已开启" : "已关闭");
+    snprintf(state_text[TILE_EQ], sizeof(state_text[TILE_EQ]), "%s", tone_on ? "已开启" : "已关闭");
+
     on[TILE_FADE] = st.fade_enabled;
     if (st.fade_enabled) snprintf(state_text[TILE_FADE], sizeof(state_text[TILE_FADE]), "%d ms", st.fade_ms);
     else snprintf(state_text[TILE_FADE], sizeof(state_text[TILE_FADE]), "关闭");
+
     on[TILE_BASS] = st.bass_enabled;
     if (st.bass_enabled) snprintf(state_text[TILE_BASS], sizeof(state_text[TILE_BASS]), "%d%%", st.bass_level);
     else snprintf(state_text[TILE_BASS], sizeof(state_text[TILE_BASS]), "关闭");
+
     on[TILE_HAAS] = st.haas_enabled;
     if (st.haas_enabled) snprintf(state_text[TILE_HAAS], sizeof(state_text[TILE_HAAS]), "%d%%", st.haas_level);
     else snprintf(state_text[TILE_HAAS], sizeof(state_text[TILE_HAAS]), "关闭");
+
     on[TILE_CROSSFEED] = st.crossfeed_enabled;
     if (st.crossfeed_enabled) snprintf(state_text[TILE_CROSSFEED], sizeof(state_text[TILE_CROSSFEED]), "%d%%", st.crossfeed);
     else snprintf(state_text[TILE_CROSSFEED], sizeof(state_text[TILE_CROSSFEED]), "关闭");
+
     on[TILE_ANTI] = st.anti_enabled;
     if (st.anti_enabled) snprintf(state_text[TILE_ANTI], sizeof(state_text[TILE_ANTI]), "%d%%", st.anti_level);
     else snprintf(state_text[TILE_ANTI], sizeof(state_text[TILE_ANTI]), "关闭");
+
     on[TILE_WIDTH] = st.width_enabled;
     if (st.width_enabled) snprintf(state_text[TILE_WIDTH], sizeof(state_text[TILE_WIDTH]), "%d%%", st.width_pct);
     else snprintf(state_text[TILE_WIDTH], sizeof(state_text[TILE_WIDTH]), "关闭");
+
     on[TILE_OUTPUT] = strcmp(st.output, "usb_dac") == 0;
     snprintf(state_text[TILE_OUTPUT], sizeof(state_text[TILE_OUTPUT]), "%s",
              on[TILE_OUTPUT] ? "USB DAC" : (st.usb_dac ? "内置" : "未接 DAC"));
 
     for (int i = 0; i < TILE_COUNT; i++) {
-        if (!g_tiles[i].box) continue;
-        if (i == TILE_OUTPUT && !st.usb_dac && !on[i]) {
-            lv_obj_set_style_bg_opa(g_tiles[i].box, 18, 0);
-        } else {
-            lv_obj_set_style_bg_color(g_tiles[i].box,
-                                      on[i] ? lv_color_hex(tile_accents[i]) : lv_color_white(), 0);
-            lv_obj_set_style_bg_opa(g_tiles[i].box, on[i] ? 232 : 18, 0);
+        bool muted = (i == TILE_OUTPUT && !st.usb_dac && !on[i]);
+        apply_tile_visual(&g_tiles[i], on[i], muted);
+        if (g_tiles[i].state && strcmp(g_tiles[i].last_state, state_text[i]) != 0) {
+            snprintf(g_tiles[i].last_state, sizeof(g_tiles[i].last_state), "%.23s", state_text[i]);
+            lv_label_set_text(g_tiles[i].state, state_text[i]);
         }
-        lv_obj_set_style_bg_opa(g_tiles[i].glyph_box, on[i] ? 54 : 24, 0);
-        if (g_tiles[i].state) lv_label_set_text(g_tiles[i].state, state_text[i]);
     }
 
     g_syncing = true;
     if (g_sliders[0].slider) {
-        if (!lv_obj_has_state(g_sliders[0].slider, LV_STATE_PRESSED))
+        if (!lv_obj_has_state(g_sliders[0].slider, LV_STATE_PRESSED) &&
+            (int) lv_slider_get_value(g_sliders[0].slider) != st.volume)
             lv_slider_set_value(g_sliders[0].slider, st.volume, LV_ANIM_OFF);
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%d%%", st.volume);
-        if (g_sliders[0].value) lv_label_set_text(g_sliders[0].value, buf);
+        int cur_v = (int) lv_slider_get_value(g_sliders[0].slider);
+        if (cur_v != g_sliders[0].last_val) {
+            g_sliders[0].last_val = cur_v;
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d%%", cur_v);
+            if (g_sliders[0].value) lv_label_set_text(g_sliders[0].value, buf);
+            update_slider_contrast(&g_sliders[0], cur_v);
+        }
     }
     if (g_sliders[1].slider) {
         int bright = shelf_power_brightness_get();
-        if (!lv_obj_has_state(g_sliders[1].slider, LV_STATE_PRESSED))
+        if (!lv_obj_has_state(g_sliders[1].slider, LV_STATE_PRESSED) &&
+            (int) lv_slider_get_value(g_sliders[1].slider) != bright)
             lv_slider_set_value(g_sliders[1].slider, bright, LV_ANIM_OFF);
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%d%%", bright);
-        if (g_sliders[1].value) lv_label_set_text(g_sliders[1].value, buf);
+        int cur_b = (int) lv_slider_get_value(g_sliders[1].slider);
+        if (cur_b != g_sliders[1].last_val) {
+            g_sliders[1].last_val = cur_b;
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d%%", cur_b);
+            if (g_sliders[1].value) lv_label_set_text(g_sliders[1].value, buf);
+            update_slider_contrast(&g_sliders[1], cur_b);
+        }
     }
     g_syncing = false;
 
@@ -249,24 +563,48 @@ static void refresh_states(void)
     memset(&mst, 0, sizeof(mst));
     bool have_music = shelf_audio_read_state(&mst);
     const char * title = (have_music && mst.title[0]) ? mst.title : "未播放";
-    if (g_music_title) lv_label_set_text(g_music_title, title);
-    const char * sub = "未播放 · 点击打开音乐";
-    if (have_music) {
-        if (mst.state == SHELF_AUDIO_PLAYING) sub = "正在播放 · 点击打开音乐";
-        else if (mst.state == SHELF_AUDIO_PAUSED) sub = "已暂停 · 点击打开音乐";
+    if (g_music_title && strcmp(g_last_music_title, title) != 0) {
+        snprintf(g_last_music_title, sizeof(g_last_music_title), "%s", title);
+        lv_label_set_text(g_music_title, title);
     }
-    if (g_music_sub) lv_label_set_text(g_music_sub, sub);
-    if (g_play_icon)
-        shelf_icon_set(g_play_icon,
-                       have_music && mst.state == SHELF_AUDIO_PLAYING ? "pause_fill" : "play_arrow_fill");
-    if (g_hint) lv_label_set_text(g_hint, "下拉打开 · 上滑或点击空白收起");
+
+    char sub[224];
+    if (have_music && mst.artist[0]) {
+        if (mst.state == SHELF_AUDIO_PLAYING)
+            snprintf(sub, sizeof(sub), "%s · 正在播放", mst.artist);
+        else if (mst.state == SHELF_AUDIO_PAUSED)
+            snprintf(sub, sizeof(sub), "%s · 已暂停", mst.artist);
+        else
+            snprintf(sub, sizeof(sub), "%s", mst.artist);
+    } else if (have_music && mst.state == SHELF_AUDIO_PLAYING) {
+        snprintf(sub, sizeof(sub), "正在播放 · 点击打开音乐");
+    } else if (have_music && mst.state == SHELF_AUDIO_PAUSED) {
+        snprintf(sub, sizeof(sub), "已暂停 · 点击打开音乐");
+    } else {
+        snprintf(sub, sizeof(sub), "未播放 · 点击打开音乐");
+    }
+    if (g_music_sub && strcmp(g_last_music_sub, sub) != 0) {
+        snprintf(g_last_music_sub, sizeof(g_last_music_sub), "%s", sub);
+        lv_label_set_text(g_music_sub, sub);
+    }
+
+    int is_playing = (have_music && mst.state == SHELF_AUDIO_PLAYING) ? 1 : 0;
+    if (g_play_icon && is_playing != g_last_music_playing) {
+        g_last_music_playing = is_playing;
+        shelf_icon_set(g_play_icon, is_playing ? "pause_fill" : "play_arrow_fill");
+        lv_obj_set_style_image_recolor(g_play_icon, lv_color_hex(SHELF_COL_ON_PRIMARY), 0);
+        lv_obj_set_style_image_recolor_opa(g_play_icon, LV_OPA_COVER, 0);
+    }
+
+    drawer_sync_cover(have_music ? mst.path : NULL);
 
     shelf_wifi_state_t wifi;
     shelf_wifi_get_state(&wifi);
-    conn_button_state(g_wifi_btn, g_wifi_icon, wifi.enabled, wifi.busy);
+    conn_button_state(g_wifi_btn, g_wifi_icon, &g_wifi_active, &g_wifi_vis_state, wifi.enabled, wifi.busy);
     shelf_bt_state_t bt;
     shelf_bt_get_state(&bt);
-    conn_button_state(g_bt_btn, g_bt_icon, bt.enabled, bt.busy);
+    conn_button_state(g_bt_btn, g_bt_icon, &g_bt_active, &g_bt_vis_state, bt.enabled, bt.busy);
+
     if (g_tab == 1) update_notify_count();
 }
 
@@ -321,9 +659,11 @@ static void slider_changed_cb(lv_event_t * e)
     drawer_slider_t * s = (drawer_slider_t *) lv_event_get_user_data(e);
     if (!s || !s->slider || g_syncing) return;
     int v = (int) lv_slider_get_value(s->slider);
+    s->last_val = v;
     char buf[16];
     snprintf(buf, sizeof(buf), "%d%%", v);
     if (s->value) lv_label_set_text(s->value, buf);
+    update_slider_contrast(s, v);
     if (s->kind == 0)
         shelf_audioc_command("set_volume %d", v);
     else
@@ -332,61 +672,38 @@ static void slider_changed_cb(lv_event_t * e)
 
 static lv_obj_t * make_slider_row(lv_obj_t * parent, int y, const char * icon,
                                   const char * title, uint32_t accent, int kind,
-                                  int initial, bool do_sync_cb)
+                                  int initial)
 {
-    lv_obj_t * row = ui_obj(parent, 20, y, 408, 64);
-    lv_obj_set_style_bg_color(row, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(row, 16, 0);
-    lv_obj_set_style_radius(row, 22, 0);
-    lv_obj_set_style_clip_corner(row, true, 0);
-
-    lv_obj_t * slider = lv_slider_create(row);
-    lv_obj_remove_style_all(slider);
-    lv_obj_set_pos(slider, 0, 0);
-    lv_obj_set_size(slider, 408, 64);
-    lv_slider_set_range(slider, 0, 100);
-    lv_slider_set_value(slider, initial, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(slider, lv_color_white(), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(slider, lv_color_hex(accent), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(slider, 210, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(slider, 22, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_KNOB);
-    lv_obj_set_style_border_width(slider, 0, LV_PART_KNOB);
-    lv_obj_clear_flag(slider, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_t * row = shelf_ui_box(parent, INNER_X, y, INNER_W, SLIDER_H);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     drawer_slider_t * s = &g_sliders[kind];
     s->kind = kind;
     s->row = row;
-    s->slider = slider;
-    if (do_sync_cb)
-        lv_obj_add_event_cb(slider, slider_changed_cb, LV_EVENT_VALUE_CHANGED, s);
+    s->last_val = initial;
+    s->last_contrast_bucket = -1;
+    s->slider = shelf_ui_slider(row, 0, 0, INNER_W, SLIDER_H,
+                                SHELF_SLIDER_PILL, 0, 100, initial,
+                                accent, slider_changed_cb, s);
+    lv_obj_set_style_clip_corner(s->slider, true, 0);
 
-    lv_obj_t * ib = ui_obj(row, 12, 14, 36, 36);
-    lv_obj_clear_flag(ib, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(ib, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(ib, 26, 0);
-    lv_obj_set_style_radius(ib, 18, 0);
-    shelf_icon_create(ib, icon, 6, 6, 24);
+    s->icon = shelf_ui_icon(row, icon, 16, (SLIDER_H - 24) / 2, 24, SHELF_COL_ON_PRIMARY);
+    lv_obj_clear_flag(s->icon, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t * tl = lv_label_create(row);
-    lv_label_set_text(tl, title);
-    set_font(tl, g_font_14);
-    lv_obj_set_style_text_color(tl, lv_color_white(), 0);
-    lv_obj_set_pos(tl, 56, 18);
-    lv_obj_clear_flag(tl, LV_OBJ_FLAG_CLICKABLE);
+    s->title = shelf_ui_label(row, title, SHELF_FONT_BODY, SHELF_COL_ON_PRIMARY);
+    lv_obj_set_pos(s->title, 50, (SLIDER_H - 18) / 2);
+    lv_obj_clear_flag(s->title, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t * vl = lv_label_create(row);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d%%", initial);
-    lv_label_set_text(vl, buf);
-    set_font(vl, g_font_14);
-    lv_obj_set_style_text_color(vl, lv_color_white(), 0);
-    lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_pos(vl, 330, 18);
-    lv_obj_set_width(vl, 60);
-    lv_obj_clear_flag(vl, LV_OBJ_FLAG_CLICKABLE);
-    s->value = vl;
+    s->value = shelf_ui_label(row, buf, SHELF_FONT_BODY, SHELF_COL_ON_SURFACE);
+    lv_obj_set_style_text_align(s->value, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(s->value, INNER_W - 76, (SLIDER_H - 18) / 2);
+    lv_obj_set_width(s->value, 60);
+    lv_obj_clear_flag(s->value, LV_OBJ_FLAG_CLICKABLE);
+
+    update_slider_contrast(s, initial);
     return row;
 }
 
@@ -397,44 +714,37 @@ static void build_tiles(lv_obj_t * panel)
         int row = i / 4;
         int x = TILE_X0 + col * TILE_COL_PITCH;
         int y = TILE_Y0 + row * TILE_ROW_PITCH;
-        lv_obj_t * box = ui_obj(panel, x, y, TILE_W, TILE_H);
+
+        lv_obj_t * box = shelf_ui_box(panel, x, y, TILE_W, TILE_H);
         lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(box, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_style_bg_color(box, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(box, 18, 0);
-        lv_obj_set_style_bg_opa(box, 30, LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_radius(box, 22, 0);
-        lv_obj_set_style_border_width(box, 1, 0);
-        lv_obj_set_style_border_color(box, lv_color_white(), 0);
-        lv_obj_set_style_border_opa(box, 22, 0);
+        lv_obj_add_style(box, &g_shelf_styles.card_md, 0);
+        lv_obj_add_style(box, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
         lv_obj_add_event_cb(box, tile_clicked_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) i);
-        g_tiles[i].box = box;
-        g_tiles[i].accent = tile_accents[i];
 
-        lv_obj_t * gb = ui_obj(box, 12, 10, 34, 34);
+        g_tiles[i].box = box;
+        g_tiles[i].is_teal = (i == TILE_OUTPUT);
+        g_tiles[i].active = false;
+
+        lv_obj_t * gb = shelf_ui_box(box, 12, 10, 34, 34);
         lv_obj_clear_flag(gb, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_bg_color(gb, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(gb, 24, 0);
+        lv_obj_set_style_bg_color(gb, lv_color_hex(SHELF_COL_SURFACE_LOW), 0);
+        lv_obj_set_style_bg_opa(gb, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(gb, 17, 0);
         g_tiles[i].glyph_box = gb;
-        g_tiles[i].icon = shelf_icon_create(gb, tile_icons[i], 5, 5, 24);
+        g_tiles[i].icon = shelf_ui_icon(gb, tile_icons[i], 6, 6, 22, TILE_ICON_INACTIVE);
 
-        lv_obj_t * title = lv_label_create(box);
-        lv_label_set_text(title, tile_titles[i]);
-        set_font(title, g_font_14);
-        lv_obj_set_style_text_color(title, lv_color_white(), 0);
+        lv_obj_t * title = shelf_ui_label(box, tile_titles[i], SHELF_FONT_BODY, TILE_LABEL_INACTIVE);
         lv_obj_set_pos(title, 12, 50);
-        lv_obj_set_size(title, 74, 18);
+        lv_obj_set_size(title, 76, 18);
+        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_clear_flag(title, LV_OBJ_FLAG_CLICKABLE);
         g_tiles[i].title = title;
 
-        lv_obj_t * state = lv_label_create(box);
-        lv_label_set_text(state, "关闭");
-        set_font(state, g_font_12);
-        lv_obj_set_style_text_color(state, lv_color_white(), 0);
-        lv_obj_set_style_text_opa(state, 190, 0);
-        lv_obj_set_pos(state, 12, 70);
-        lv_obj_set_size(state, 74, 16);
+        lv_obj_t * state = shelf_ui_label(box, "关闭", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+        lv_obj_set_pos(state, 12, 71);
+        lv_obj_set_size(state, 76, 16);
+        lv_label_set_long_mode(state, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_clear_flag(state, LV_OBJ_FLAG_CLICKABLE);
         g_tiles[i].state = state;
     }
@@ -455,67 +765,74 @@ static void transport_cb(lv_event_t * e)
     if (cmd) shelf_audio_command("%s", cmd);
 }
 
-static lv_obj_t * make_transport_btn(lv_obj_t * parent, int x, int y, int w, int h,
-                                     const char * icon, const char * cmd, uint32_t bg, lv_opa_t opa)
-{
-    lv_obj_t * b = ui_obj(parent, x, y, w, h);
-    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_opa(b, opa, 0);
-    lv_obj_set_style_opa(b, 180, LV_STATE_PRESSED);
-    lv_obj_set_style_radius(b, h / 2, 0);
-    if (cmd) lv_obj_add_event_cb(b, transport_cb, LV_EVENT_SHORT_CLICKED, (void *) cmd);
-    lv_obj_t * l = shelf_icon_create(b, icon, 0, 0, 24);
-    lv_obj_center(l);
-    return l;
-}
-
 static void build_music_card(lv_obj_t * panel)
 {
-    lv_obj_t * card = ui_obj(panel, 20, 480, 408, 158);
+    lv_obj_t * card = shelf_ui_box(panel, INNER_X, MUSIC_CARD_Y, INNER_W, MUSIC_CARD_H);
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(card, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(card, 14, 0);
-    lv_obj_set_style_bg_opa(card, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(card, 24, 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(card, 24, 0);
+    lv_obj_add_style(card, &g_shelf_styles.card, 0);
+    lv_obj_add_style(card, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
     lv_obj_add_event_cb(card, music_card_cb, LV_EVENT_SHORT_CLICKED, NULL);
     g_music_card = card;
 
-    lv_obj_t * cover = ui_obj(card, 16, 16, 76, 76);
-    lv_obj_clear_flag(cover, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(cover, lv_color_hex(0x27446E), 0);
-    lv_obj_set_style_bg_grad_color(cover, lv_color_hex(0x2F7CF6), 0);
-    lv_obj_set_style_bg_grad_dir(cover, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(cover, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(cover, 18, 0);
-    shelf_icon_create(cover, "music_note", 22, 22, 32);
+    /* 56x56 album cover slot with Terracotta Soft music-note fallback */
+    g_music_cover_box = shelf_ui_box(card, 16, 16, COVER_SIDE, COVER_SIDE);
+    lv_obj_clear_flag(g_music_cover_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(g_music_cover_box, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER), 0);
+    lv_obj_set_style_bg_opa(g_music_cover_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_music_cover_box, 14, 0);
+    lv_obj_set_style_border_width(g_music_cover_box, 1, 0);
+    lv_obj_set_style_border_color(g_music_cover_box, lv_color_hex(TILE_AUDIO_BORDER), 0);
+    lv_obj_set_style_clip_corner(g_music_cover_box, true, 0);
 
-    g_music_title = lv_label_create(card);
-    lv_label_set_text(g_music_title, "未播放");
-    set_font(g_music_title, g_font_18);
-    lv_obj_set_style_text_color(g_music_title, lv_color_white(), 0);
+    g_music_cover_icon = shelf_ui_icon(g_music_cover_box, "music_note",
+                                       (COVER_SIDE - 26) / 2, (COVER_SIDE - 26) / 2,
+                                       26, SHELF_COL_PRIMARY);
+
+    g_music_cover_img = lv_image_create(g_music_cover_box);
+    lv_obj_remove_style_all(g_music_cover_img);
+    lv_obj_set_pos(g_music_cover_img, 0, 0);
+    lv_obj_set_size(g_music_cover_img, COVER_SIDE, COVER_SIDE);
+    lv_image_set_inner_align(g_music_cover_img, LV_IMAGE_ALIGN_COVER);
+    lv_obj_clear_flag(g_music_cover_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_music_cover_img, LV_OBJ_FLAG_HIDDEN);
+
+    g_music_title = shelf_ui_label(card, "未播放", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_label_set_long_mode(g_music_title, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(g_music_title, 108, 18);
-    lv_obj_set_size(g_music_title, 280, 26);
+    lv_obj_set_pos(g_music_title, 86, 18);
+    lv_obj_set_size(g_music_title, 314, 26);
     lv_obj_clear_flag(g_music_title, LV_OBJ_FLAG_CLICKABLE);
 
-    g_music_sub = lv_label_create(card);
-    lv_label_set_text(g_music_sub, "未播放 · 点击打开音乐");
-    set_font(g_music_sub, g_font_12);
-    lv_obj_set_style_text_color(g_music_sub, lv_color_white(), 0);
-    lv_obj_set_style_text_opa(g_music_sub, 160, 0);
-    lv_obj_set_pos(g_music_sub, 108, 48);
-    lv_obj_set_size(g_music_sub, 280, 18);
+    g_music_sub = shelf_ui_label(card, "未播放 · 点击打开音乐", SHELF_FONT_BODY,
+                                 SHELF_COL_ON_SURFACE_VARIANT);
+    lv_label_set_long_mode(g_music_sub, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_pos(g_music_sub, 86, 48);
+    lv_obj_set_size(g_music_sub, 314, 20);
     lv_obj_clear_flag(g_music_sub, LV_OBJ_FLAG_CLICKABLE);
 
-    make_transport_btn(card, 104, 88, 62, 38, "skip_previous_fill", "prev", 0xFFFFFF, 24);
-    g_play_icon = make_transport_btn(card, 174, 86, 68, 42, "play_arrow_fill", "toggle", 0x2F7CF6, 225);
-    make_transport_btn(card, 250, 88, 62, 38, "skip_next_fill", "next", 0xFFFFFF, 24);
+    shelf_ui_divider(card, 16, 84, INNER_W - 32, false);
+
+    /* Centered >=48px transport controls: Prev (48x48), Play/Pause (88x48), Next (48x48) */
+    lv_obj_t * prev_btn = shelf_ui_button(card, 108, 94, 48, 48,
+                                          SHELF_BTN_ICON_TONAL, "skip_previous_fill", NULL,
+                                          transport_cb, (void *) "prev");
+    if (lv_obj_get_child_count(prev_btn) > 0) {
+        lv_obj_t * ic = lv_obj_get_child(prev_btn, 0);
+        lv_obj_set_style_image_recolor(ic, lv_color_hex(SHELF_COL_ON_SURFACE), 0);
+    }
+
+    lv_obj_t * play_btn = shelf_ui_button(card, 164, 94, 88, 48,
+                                          SHELF_BTN_FILLED, "play_arrow_fill", NULL,
+                                          transport_cb, (void *) "toggle");
+    g_play_icon = lv_obj_get_child_count(play_btn) > 0 ? lv_obj_get_child(play_btn, 0) : NULL;
+
+    lv_obj_t * next_btn = shelf_ui_button(card, 260, 94, 48, 48,
+                                          SHELF_BTN_ICON_TONAL, "skip_next_fill", NULL,
+                                          transport_cb, (void *) "next");
+    if (lv_obj_get_child_count(next_btn) > 0) {
+        lv_obj_t * ic = lv_obj_get_child(next_btn, 0);
+        lv_obj_set_style_image_recolor(ic, lv_color_hex(SHELF_COL_ON_SURFACE), 0);
+    }
 }
 
 static void backdrop_cb(lv_event_t * e)
@@ -542,20 +859,17 @@ static void close_anim_done(lv_anim_t * a)
     (void) a;
     if (!g_open) {
         if (g_root) lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
+        if (g_notify_list) lv_obj_clean(g_notify_list);
         drawer_free_blur();
+        drawer_free_cover();
     }
 }
 
-static void tab_control_cb(lv_event_t * e)
+static void seg_tab_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    drawer_show_tab(0);
-}
-
-static void tab_notify_cb(lv_event_t * e)
-{
-    lv_event_stop_bubbling(e);
-    drawer_show_tab(1);
+    int index = (int) (intptr_t) lv_event_get_user_data(e);
+    drawer_show_tab(index, true);
 }
 
 static void drawer_close_btn_cb(lv_event_t * e)
@@ -577,20 +891,14 @@ static void notify_clear_cb(lv_event_t * e)
     update_notify_count();
 }
 
-static void tab_button_style(lv_obj_t * button, bool active)
-{
-    if (!button) return;
-    lv_obj_set_style_bg_color(button, active ? lv_color_hex(0x2F7CF6)
-                                             : lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(button, active ? 230 : 0, 0);
-}
-
-static void drawer_show_tab(int tab)
+static void drawer_show_tab(int tab, bool animate_tabs)
 {
     if (tab < 0 || tab > 1) tab = 0;
     bool notify = tab != 0;
     g_tab = tab;
     shelf_log("drawer: tab %s", notify ? "notify" : "control");
+
+    shelf_ui_seg_tabs_set_active(&g_tabs, tab, animate_tabs);
 
     for (int i = 0; i < TILE_COUNT; i++) {
         if (!g_tiles[i].box) continue;
@@ -614,12 +922,6 @@ static void drawer_show_tab(int tab)
             lv_obj_add_flag(g_notify_page, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    tab_button_style(g_tab_control, !notify);
-    tab_button_style(g_tab_notify, notify);
-    if (g_tab_control_label)
-        lv_obj_set_style_text_opa(g_tab_control_label, notify ? 160 : 255, 0);
-    if (g_tab_notify_label)
-        lv_obj_set_style_text_opa(g_tab_notify_label, notify ? 255 : 160, 0);
 
     if (notify) {
         if (g_notify_list)
@@ -632,37 +934,17 @@ static void drawer_show_tab(int tab)
 
 static void drawer_build_notify_page(void)
 {
-    g_notify_page = ui_obj(g_panel, 0, TILE_Y0, PANEL_W, 534);
+    g_notify_page = shelf_ui_box(g_panel, 0, NOTIFY_PAGE_Y, PANEL_W, NOTIFY_PAGE_H);
 
-    g_notify_count = lv_label_create(g_notify_page);
-    lv_label_set_text(g_notify_count, "0 条通知");
-    set_font(g_notify_count, g_font_14);
-    lv_obj_set_style_text_color(g_notify_count, lv_color_hex(0x9AA6B8), 0);
-    lv_obj_set_pos(g_notify_count, 24, 18);
+    g_notify_count = shelf_ui_label(g_notify_page, "0 条通知", SHELF_FONT_BODY,
+                                    SHELF_COL_ON_SURFACE_VARIANT);
+    lv_obj_set_pos(g_notify_count, 20, 14);
 
-    lv_obj_t * clear = ui_obj(g_notify_page, 324, 0, 104, 48);
-    lv_obj_add_flag(clear, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(clear, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(clear, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(clear, 10, 0);
-    lv_obj_set_style_bg_opa(clear, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(clear, 24, 0);
-    lv_obj_add_event_cb(clear, notify_clear_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    shelf_icon_create(clear, "delete_sweep", 12, 12, 24);
-    lv_obj_t * cl = lv_label_create(clear);
-    lv_label_set_text(cl, "全部清除");
-    set_font(cl, g_font_14);
-    lv_obj_set_style_text_color(cl, lv_color_white(), 0);
-    lv_obj_set_pos(cl, 40, 13);
-    lv_obj_clear_flag(cl, LV_OBJ_FLAG_CLICKABLE);
+    shelf_ui_button(g_notify_page, PANEL_W - INNER_X - 118, 2, 118, 44,
+                    SHELF_BTN_SECONDARY, "delete_sweep", "全部清除",
+                    notify_clear_cb, NULL);
 
-    g_notify_list = ui_obj(g_notify_page, 4, 60, 440, 474);
-    lv_obj_set_style_bg_opa(g_notify_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(g_notify_list, 0, 0);
-    lv_obj_add_flag(g_notify_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(g_notify_list, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_scroll_dir(g_notify_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(g_notify_list, LV_SCROLLBAR_MODE_OFF);
+    g_notify_list = shelf_ui_scroll_col(g_notify_page, INNER_X, 56, INNER_W, NOTIFY_PAGE_H - 60);
 
     lv_obj_add_flag(g_notify_page, LV_OBJ_FLAG_HIDDEN);
     update_notify_count();
@@ -688,7 +970,9 @@ static void bt_quick_cb(lv_event_t * e)
 
 static void drawer_build(void)
 {
-    g_root = ui_obj(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
+    init_drawer_styles();
+
+    g_root = shelf_ui_box(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_root, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(g_root, backdrop_cb, LV_EVENT_SHORT_CLICKED, NULL);
@@ -700,113 +984,63 @@ static void drawer_build(void)
     lv_obj_set_size(g_bg_img, SHELF_W, SHELF_H);
     lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    g_scrim = ui_obj(g_root, 0, 0, SHELF_W, SHELF_H);
+    /* Luminous Warm Alabaster frost veil (never dark muddy grey) */
+    g_scrim = shelf_ui_box(g_root, 0, 0, SHELF_W, SHELF_H);
     lv_obj_clear_flag(g_scrim, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_scrim, lv_color_hex(0x040912), 0);
-    lv_obj_set_style_bg_opa(g_scrim, 70, 0);
+    lv_obj_set_style_bg_color(g_scrim, lv_color_hex(BLUR_TINT_RGB), 0);
+    lv_obj_set_style_bg_opa(g_scrim, 28, 0);
 
-    g_panel = ui_obj(g_root, PANEL_X, PANEL_Y, PANEL_W, PANEL_H);
+    g_panel = shelf_ui_box(g_root, PANEL_X, PANEL_Y, PANEL_W, PANEL_H);
     lv_obj_add_flag(g_panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_panel, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_panel, lv_color_hex(0x0B1320), 0);
-    lv_obj_set_style_bg_opa(g_panel, 205, 0);
-    lv_obj_set_style_radius(g_panel, 34, 0);
-    lv_obj_set_style_border_width(g_panel, 1, 0);
-    lv_obj_set_style_border_color(g_panel, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(g_panel, 34, 0);
+    lv_obj_add_style(g_panel, &g_drawer_styles.panel, 0);
     lv_obj_set_style_clip_corner(g_panel, true, 0);
     lv_obj_add_event_cb(g_panel, panel_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(g_panel, drawer_gesture_cb, LV_EVENT_GESTURE, NULL);
 
-    lv_obj_t * handle = ui_obj(g_panel, 195, 10, 58, 5);
+    /* Top grab handle cleanly isolated at y=12 above the y=28 header row */
+    lv_obj_t * handle = shelf_ui_box(g_panel, (PANEL_W - 44) / 2, GRAB_Y, 44, 4);
     lv_obj_clear_flag(handle, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(handle, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(handle, 100, 0);
-    lv_obj_set_style_radius(handle, 3, 0);
+    lv_obj_set_style_bg_color(handle, lv_color_hex(SHELF_COL_OUTLINE), 0);
+    lv_obj_set_style_bg_opa(handle, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(handle, 2, 0);
 
-    lv_obj_t * title = lv_label_create(g_panel);
-    lv_label_set_text(title, "控制中心");
-    set_font(title, g_font_30);
-    lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_obj_set_style_text_letter_space(title, 1, 0);
-    lv_obj_set_pos(title, 24, 14);
+    /* Header row (y=28..76): M3 segmented capsule tabs + 48x48 WiFi / BT / Close */
+    static const char * const tab_labels[2] = { "控制", "通知" };
+    shelf_ui_seg_tabs_create(&g_tabs, g_panel, INNER_X, HEADER_Y, 216, HEADER_H,
+                             tab_labels, 2, 0, true, seg_tab_cb);
 
-    lv_obj_t * tab_box = ui_obj(g_panel, 24, TABS_Y, 160, TABS_H);
-    lv_obj_set_style_bg_color(tab_box, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(tab_box, 10, 0);
-    lv_obj_set_style_radius(tab_box, TABS_H / 2, 0);
+    g_wifi_btn = shelf_ui_button(g_panel, 272, HEADER_Y, 48, 48,
+                                 SHELF_BTN_ICON_CIRCLE, "wifi", NULL,
+                                 wifi_quick_cb, NULL);
+    g_wifi_icon = lv_obj_get_child_count(g_wifi_btn) > 0 ? lv_obj_get_child(g_wifi_btn, 0) : NULL;
+    g_wifi_active = false;
 
-    g_tab_control = ui_obj(tab_box, 0, 0, 80, TABS_H);
-    lv_obj_add_flag(g_tab_control, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_tab_control, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_radius(g_tab_control, TABS_H / 2, 0);
-    lv_obj_set_style_opa(g_tab_control, 170, LV_STATE_PRESSED);
-    lv_obj_add_event_cb(g_tab_control, tab_control_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_tab_control_label = lv_label_create(g_tab_control);
-    lv_label_set_text(g_tab_control_label, "控制");
-    set_font(g_tab_control_label, g_font_14);
-    lv_obj_set_style_text_color(g_tab_control_label, lv_color_white(), 0);
-    lv_obj_center(g_tab_control_label);
+    g_bt_btn = shelf_ui_button(g_panel, 328, HEADER_Y, 48, 48,
+                               SHELF_BTN_ICON_CIRCLE, "bluetooth", NULL,
+                               bt_quick_cb, NULL);
+    g_bt_icon = lv_obj_get_child_count(g_bt_btn) > 0 ? lv_obj_get_child(g_bt_btn, 0) : NULL;
+    g_bt_active = false;
 
-    g_tab_notify = ui_obj(tab_box, 80, 0, 80, TABS_H);
-    lv_obj_add_flag(g_tab_notify, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_tab_notify, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_radius(g_tab_notify, TABS_H / 2, 0);
-    lv_obj_set_style_opa(g_tab_notify, 170, LV_STATE_PRESSED);
-    lv_obj_add_event_cb(g_tab_notify, tab_notify_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_tab_notify_label = lv_label_create(g_tab_notify);
-    lv_label_set_text(g_tab_notify_label, "通知");
-    set_font(g_tab_notify_label, g_font_14);
-    lv_obj_set_style_text_color(g_tab_notify_label, lv_color_white(), 0);
-    lv_obj_center(g_tab_notify_label);
-
-    lv_obj_t * close = ui_obj(g_panel, 384, 12, 48, 48);
-    lv_obj_add_flag(close, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(close, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(close, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(close, 10, 0);
-    lv_obj_set_style_bg_opa(close, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(close, 24, 0);
-    lv_obj_add_event_cb(close, drawer_close_btn_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    shelf_icon_create(close, "close", 12, 12, 24);
-
-    g_wifi_btn = ui_obj(g_panel, 280, 12, 48, 48);
-    lv_obj_add_flag(g_wifi_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_wifi_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_wifi_btn, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(g_wifi_btn, 12, 0);
-    lv_obj_set_style_bg_opa(g_wifi_btn, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(g_wifi_btn, 24, 0);
-    lv_obj_add_event_cb(g_wifi_btn, wifi_quick_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_wifi_icon = shelf_icon_create(g_wifi_btn, "wifi", 12, 12, 24);
-
-    g_bt_btn = ui_obj(g_panel, 332, 12, 48, 48);
-    lv_obj_add_flag(g_bt_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_bt_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_bt_btn, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(g_bt_btn, 12, 0);
-    lv_obj_set_style_bg_opa(g_bt_btn, 24, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(g_bt_btn, 24, 0);
-    lv_obj_add_event_cb(g_bt_btn, bt_quick_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_bt_icon = shelf_icon_create(g_bt_btn, "bluetooth", 12, 12, 24);
-
-    g_hint = lv_label_create(g_panel);
-    lv_label_set_text(g_hint, "下拉打开 · 上滑或点击空白收起");
-    set_font(g_hint, g_font_12);
-    lv_obj_set_style_text_color(g_hint, lv_color_white(), 0);
-    lv_obj_set_style_text_opa(g_hint, 110, 0);
-    lv_obj_set_pos(g_hint, 24, 646);
-    lv_obj_set_width(g_hint, 400);
-    lv_obj_set_style_text_align(g_hint, LV_TEXT_ALIGN_CENTER, 0);
+    shelf_ui_button(g_panel, 384, HEADER_Y, 48, 48,
+                    SHELF_BTN_ICON_CIRCLE, "close", NULL,
+                    drawer_close_btn_cb, NULL);
 
     build_tiles(g_panel);
-    make_slider_row(g_panel, 326, "volume_up", "系统音量", 0x3B82F6, 0, 60, true);
-    make_slider_row(g_panel, 398, "brightness_6", "屏幕亮度", 0xF59E0B, 1,
-                    shelf_power_brightness_get(), true);
+    make_slider_row(g_panel, SLIDER_VOL_Y, "volume_up", "系统音量",
+                    SHELF_COL_PRIMARY, 0, 60);
+    make_slider_row(g_panel, SLIDER_BRI_Y, "brightness_6", "屏幕亮度",
+                    SHELF_COL_INK_PILL, 1, shelf_power_brightness_get());
     build_music_card(g_panel);
     drawer_build_notify_page();
-    drawer_show_tab(0);
 
+    g_hint = shelf_ui_label(g_panel, "上滑或点击空白收起", SHELF_FONT_CAPTION,
+                            SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(g_hint, INNER_X, HINT_Y);
+    lv_obj_set_width(g_hint, INNER_W);
+    lv_obj_set_style_text_align(g_hint, LV_TEXT_ALIGN_CENTER, 0);
+
+    drawer_show_tab(0, false);
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -819,18 +1053,26 @@ void shelf_drawer_init(shelf_drawer_open_app_cb open_app)
     g_scrim = NULL;
     g_panel = NULL;
     g_hint = NULL;
+    g_music_card = NULL;
+    g_music_cover_box = NULL;
+    g_music_cover_icon = NULL;
+    g_music_cover_img = NULL;
     g_music_title = NULL;
     g_music_sub = NULL;
     g_play_icon = NULL;
-    g_music_card = NULL;
     g_wifi_btn = NULL;
     g_wifi_icon = NULL;
+    g_wifi_active = false;
+    g_wifi_vis_state = -1;
     g_bt_btn = NULL;
     g_bt_icon = NULL;
-    g_tab_control = NULL;
-    g_tab_notify = NULL;
-    g_tab_control_label = NULL;
-    g_tab_notify_label = NULL;
+    g_bt_active = false;
+    g_bt_vis_state = -1;
+    g_last_notify_cnt = -1;
+    g_last_music_title[0] = '\0';
+    g_last_music_sub[0] = '\0';
+    g_last_music_playing = -1;
+    memset(&g_tabs, 0, sizeof(g_tabs));
     g_notify_page = NULL;
     g_notify_list = NULL;
     g_notify_count = NULL;
@@ -839,6 +1081,10 @@ void shelf_drawer_init(shelf_drawer_open_app_cb open_app)
     memset(g_tiles, 0, sizeof(g_tiles));
     memset(&g_blur_dsc, 0, sizeof(g_blur_dsc));
     g_blur_pixels = NULL;
+    memset(&g_cover_dsc, 0, sizeof(g_cover_dsc));
+    g_cover_pixels = NULL;
+    g_cover_path[0] = '\0';
+    g_cover_attempted = false;
     drawer_build();
 }
 
@@ -853,25 +1099,18 @@ void shelf_drawer_update(void)
 static void drawer_open_ex(int tab)
 {
     if (!g_root) return;
-    if (!g_open) {
+    bool was_open = g_open;
+    if (!was_open) {
         g_open = true;
         drawer_build_blur();
         refresh_states();
         lv_obj_remove_flag(g_root, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(g_root);
-        lv_obj_set_style_opa(g_root, LV_OPA_COVER, 0);
-        lv_anim_delete(g_panel, anim_y_cb);
+        shelf_anim_opa(g_root, LV_OPA_TRANSP, LV_OPA_COVER, SHELF_ANIM_TAB_MS, NULL);
         lv_obj_set_y(g_panel, -PANEL_H - 20);
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, g_panel);
-        lv_anim_set_values(&a, -PANEL_H - 20, PANEL_Y);
-        lv_anim_set_duration(&a, 220);
-        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-        lv_anim_set_exec_cb(&a, anim_y_cb);
-        lv_anim_start(&a);
+        shelf_anim_move_y(g_panel, PANEL_Y, SHELF_ANIM_SHEET_MS, NULL);
     }
-    drawer_show_tab(tab);
+    drawer_show_tab(tab, was_open);
 }
 
 void shelf_drawer_open(void)
@@ -890,16 +1129,8 @@ void shelf_drawer_close(void)
     g_open = false;
     if (g_tab == 1) shelf_notify_ui_embed_close();
     if (!g_root) return;
-    lv_anim_delete(g_panel, anim_y_cb);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, g_panel);
-    lv_anim_set_values(&a, lv_obj_get_y(g_panel), -PANEL_H - 20);
-    lv_anim_set_duration(&a, 180);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, anim_y_cb);
-    lv_anim_set_completed_cb(&a, close_anim_done);
-    lv_anim_start(&a);
+    shelf_anim_opa(g_root, LV_OPA_COVER, LV_OPA_TRANSP, SHELF_ANIM_TAB_MS, NULL);
+    shelf_anim_move_y(g_panel, -PANEL_H - 20, SHELF_ANIM_TAB_MS, close_anim_done);
 }
 
 bool shelf_drawer_is_open(void)

@@ -1,4 +1,4 @@
-#include "shelf_light.h"
+#include "shelf_ui_kit.h"
 #include "shelf_ime.h"
 
 #include <stdio.h>
@@ -7,10 +7,12 @@
 #define IME_W 480
 #define IME_H 438
 #define IME_Y (SHELF_H - IME_H)
-#define KB_X 18
-#define KB_Y 50
-#define KB_W (IME_W - 36)
-#define KB_H (IME_H - KB_Y - 8)
+#define BAR_Y 8
+#define BAR_H 48
+#define KB_X  12
+#define KB_Y  62
+#define KB_W  (IME_W - 24)
+#define KB_H  (IME_H - KB_Y - 10)
 
 static lv_obj_t * g_root;
 static lv_obj_t * g_kb_en;
@@ -27,21 +29,6 @@ static bool g_open;
 static bool g_animating;
 static lv_pinyin_dict_t * g_custom_dict;
 
-static lv_obj_t * ime_obj(lv_obj_t * parent, int x, int y, int w, int h)
-{
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
-}
-
-static void set_font(lv_obj_t * label, lv_font_t * font)
-{
-    if (font) lv_obj_set_style_text_font(label, font, 0);
-}
-
 static void style_keyboard(lv_obj_t * kb)
 {
     if (!kb) return;
@@ -54,31 +41,41 @@ static void style_keyboard(lv_obj_t * kb)
     lv_obj_set_style_border_width(kb, 0, 0);
     lv_obj_set_style_pad_all(kb, 0, 0);
     lv_obj_set_style_pad_row(kb, 6, 0);
-    lv_obj_set_style_pad_column(kb, 4, 0);
-    lv_obj_set_style_text_font(kb, &lv_font_montserrat_14, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(kb, lv_color_hex(0xFFFFFF), LV_PART_ITEMS);
+    lv_obj_set_style_pad_column(kb, 5, 0);
+
+    lv_font_t * key_font = g_font_18 ? g_font_18 : (g_font_14 ? g_font_14 : SHELF_FONT_BODY);
+    if (key_font) lv_obj_set_style_text_font(kb, key_font, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_SURFACE_CARD), LV_PART_ITEMS);
     lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
-    lv_obj_set_style_text_color(kb, lv_color_hex(LIGHT_INK), LV_PART_ITEMS);
-    lv_obj_set_style_radius(kb, 11, LV_PART_ITEMS);
-    lv_obj_set_style_border_width(kb, 0, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(kb, lv_color_hex(LIGHT_SELECTED), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_SURFACE), LV_PART_ITEMS);
+    lv_obj_set_style_radius(kb, 10, LV_PART_ITEMS);
+    lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                              LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_PRIMARY),
+                                  LV_PART_ITEMS | LV_STATE_PRESSED);
     lv_keyboard_set_popovers(kb, false);
     lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
 }
 
 static void update_lang_button(void)
 {
-    if (!g_lang_label) return;
+    if (!g_lang_label || !g_lang_btn) return;
     lv_label_set_text(g_lang_label, g_cn ? "中" : "英");
-    lv_obj_set_style_text_color(g_lang_label,
-                                lv_color_hex(g_cn ? 0xFFFFFF : LIGHT_INK), 0);
-    lv_obj_set_style_bg_color(g_lang_btn, g_cn ? lv_color_hex(LIGHT_PRIMARY) : lv_color_white(), 0);
+    if (g_cn) {
+        lv_obj_set_style_bg_color(g_lang_btn, lv_color_hex(SHELF_COL_PRIMARY), 0);
+        lv_obj_set_style_border_width(g_lang_btn, 0, 0);
+        lv_obj_set_style_text_color(g_lang_label, lv_color_hex(SHELF_COL_ON_PRIMARY), 0);
+    } else {
+        lv_obj_set_style_bg_color(g_lang_btn, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
+        lv_obj_set_style_border_width(g_lang_btn, 1, 0);
+        lv_obj_set_style_border_color(g_lang_btn, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+        lv_obj_set_style_text_color(g_lang_label, lv_color_hex(SHELF_COL_ON_SURFACE), 0);
+    }
     lv_obj_set_style_bg_opa(g_lang_btn, LV_OPA_COVER, 0);
-}
-
-static void anim_y_cb(void * var, int32_t v)
-{
-    lv_obj_set_y((lv_obj_t *) var, v);
 }
 
 static void show_anim_done(lv_anim_t * a)
@@ -90,17 +87,9 @@ static void show_anim_done(lv_anim_t * a)
 static void animate_to(bool open)
 {
     if (!g_root) return;
-    lv_anim_delete(g_root, anim_y_cb);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, g_root);
-    lv_anim_set_values(&a, lv_obj_get_y(g_root), open ? IME_Y : SHELF_H);
-    lv_anim_set_duration(&a, open ? 180 : 150);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, anim_y_cb);
-    lv_anim_set_completed_cb(&a, show_anim_done);
     g_animating = true;
-    lv_anim_start(&a);
+    shelf_anim_move_y(g_root, open ? IME_Y : SHELF_H,
+                      open ? SHELF_ANIM_SHEET_MS : 150, show_anim_done);
 }
 
 static void apply_keyboard_target(lv_obj_t * ta)
@@ -253,52 +242,54 @@ void shelf_ime_detach(lv_obj_t * textarea)
 void shelf_ime_init(void)
 {
     if (g_root) return;
-    g_root = ime_obj(lv_layer_top(), 0, SHELF_H, IME_W, IME_H);
+    if (!g_shelf_styles.initialized) shelf_theme_init();
+
+    /* Warm Stone deck (#EAE7E1) with crisp 1px #CBC6BC hairline border; extends
+     * +24px below viewport so top corners are 24px rounded and bottom is flush. */
+    g_root = shelf_ui_box(lv_layer_top(), 0, SHELF_H, IME_W, IME_H + 24);
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_root, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_root, lv_color_hex(LIGHT_FIELD), 0);
+    lv_obj_set_style_bg_color(g_root, lv_color_hex(SHELF_COL_SURFACE_CONTAINER), 0);
     lv_obj_set_style_bg_opa(g_root, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(g_root, 26, 0);
+    lv_obj_set_style_radius(g_root, SHELF_RAD_XL, 0);
     lv_obj_set_style_border_width(g_root, 1, 0);
-    lv_obj_set_style_border_color(g_root, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(g_root, 28, 0);
+    lv_obj_set_style_border_color(g_root, lv_color_hex(SHELF_COL_OUTLINE), 0);
+    lv_obj_set_style_border_opa(g_root, LV_OPA_COVER, 0);
 
-    /* Toolbar */
-    lv_obj_t * bar = ime_obj(g_root, 0, 0, IME_W, 46);
+    /* 48px Toolbar with >=44px hit targets */
+    lv_obj_t * bar = shelf_ui_box(g_root, 0, BAR_Y, IME_W, BAR_H);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
 
-    g_lang_btn = ime_obj(bar, 8, 5, 62, 36);
+    g_lang_btn = shelf_ui_box(bar, 12, 2, 64, 44);
     lv_obj_add_flag(g_lang_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_lang_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_lang_btn, lv_color_hex(LIGHT_PRIMARY), 0);
-    lv_obj_set_style_bg_opa(g_lang_btn, 230, 0);
-    lv_obj_set_style_radius(g_lang_btn, 12, 0);
+    lv_obj_set_style_radius(g_lang_btn, 14, 0);
+    lv_obj_add_style(g_lang_btn, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
     lv_obj_add_event_cb(g_lang_btn, lang_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_lang_label = lv_label_create(g_lang_btn);
-    set_font(g_lang_label, g_font_14 ? g_font_14 : g_font_12);
-    lv_label_set_text(g_lang_label, "英");
-    lv_obj_set_style_text_color(g_lang_label, lv_color_white(), 0);
+    g_lang_label = shelf_ui_label(g_lang_btn, "英", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_obj_center(g_lang_label);
 
-    g_cand_host = ime_obj(bar, 76, 3, 330, 40);
+    g_cand_host = shelf_ui_box(bar, 84, 2, 316, 44);
     lv_obj_clear_flag(g_cand_host, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(g_cand_host, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(g_cand_host, 10, 0);
-    lv_obj_set_style_radius(g_cand_host, 12, 0);
+    lv_obj_set_style_bg_color(g_cand_host, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
+    lv_obj_set_style_bg_opa(g_cand_host, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_cand_host, 14, 0);
+    lv_obj_set_style_border_width(g_cand_host, 1, 0);
+    lv_obj_set_style_border_color(g_cand_host, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
 
-    g_hide_btn = ime_obj(bar, 412, 5, 60, 36);
+    g_hide_btn = shelf_ui_box(bar, 408, 2, 60, 44);
     lv_obj_add_flag(g_hide_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_hide_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_hide_btn, lv_color_white(), 0);
+    lv_obj_set_style_bg_color(g_hide_btn, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
     lv_obj_set_style_bg_opa(g_hide_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(g_hide_btn, 12, 0);
+    lv_obj_set_style_radius(g_hide_btn, 14, 0);
+    lv_obj_set_style_border_width(g_hide_btn, 1, 0);
+    lv_obj_set_style_border_color(g_hide_btn, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+    lv_obj_add_style(g_hide_btn, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
     lv_obj_add_event_cb(g_hide_btn, hide_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * hl = lv_label_create(g_hide_btn);
-    lv_label_set_text(hl, "收起");
-    set_font(hl, g_font_14 ? g_font_14 : g_font_12);
-    lv_obj_set_style_text_color(hl, lv_color_hex(LIGHT_INK), 0);
-    lv_obj_center(hl);
+    lv_obj_t * hi = shelf_ui_icon(g_hide_btn, "keyboard_hide", 18, 10, 24,
+                                  SHELF_COL_ON_SURFACE_VARIANT);
+    lv_obj_center(hi);
 
     /* English keyboard */
     g_kb_en = lv_keyboard_create(g_root);
@@ -314,23 +305,32 @@ void shelf_ime_init(void)
     lv_obj_add_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
 
     g_ime = lv_ime_pinyin_create(g_root);
-    lv_obj_set_style_text_font(g_ime, g_font_18 ? g_font_18 : g_font_14, 0);
+    lv_font_t * cand_font = g_font_18 ? g_font_18 : SHELF_FONT_BODY;
+    if (cand_font) lv_obj_set_style_text_font(g_ime, cand_font, 0);
     lv_ime_pinyin_set_keyboard(g_ime, g_kb_cn);
     if (g_custom_dict) lv_ime_pinyin_set_dict(g_ime, g_custom_dict);
     g_cand_panel = lv_ime_pinyin_get_cand_panel(g_ime);
     if (g_cand_panel) {
         lv_obj_set_parent(g_cand_panel, g_cand_host);
-        lv_obj_set_pos(g_cand_panel, 0, 0);
-        lv_obj_set_size(g_cand_panel, 330, 40);
+        lv_obj_set_pos(g_cand_panel, 2, 2);
+        lv_obj_set_size(g_cand_panel, 310, 38);
+        lv_obj_set_style_bg_opa(g_cand_panel, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(g_cand_panel, 0, 0);
         lv_obj_set_style_pad_all(g_cand_panel, 2, 0);
-        lv_obj_set_style_pad_column(g_cand_panel, 2, 0);
-        lv_obj_set_style_text_font(g_cand_panel, g_font_18 ? g_font_18 : g_font_14, 0);
-        lv_obj_set_style_text_font(g_cand_panel, g_font_18 ? g_font_18 : g_font_14, LV_PART_ITEMS);
-        lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(LIGHT_INK), LV_PART_ITEMS);
-        lv_obj_set_style_bg_color(g_cand_panel, lv_color_white(), LV_PART_ITEMS);
+        lv_obj_set_style_pad_column(g_cand_panel, 4, 0);
+        if (cand_font) {
+            lv_obj_set_style_text_font(g_cand_panel, cand_font, 0);
+            lv_obj_set_style_text_font(g_cand_panel, cand_font, LV_PART_ITEMS);
+        }
+        lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(SHELF_COL_ON_SURFACE), LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(g_cand_panel, lv_color_hex(SHELF_COL_SURFACE_LOW), LV_PART_ITEMS);
         lv_obj_set_style_bg_opa(g_cand_panel, LV_OPA_COVER, LV_PART_ITEMS);
         lv_obj_set_style_radius(g_cand_panel, 10, LV_PART_ITEMS);
-        lv_obj_set_style_bg_color(g_cand_panel, lv_color_hex(LIGHT_SELECTED), LV_PART_ITEMS | LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(g_cand_panel, 0, LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(g_cand_panel, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                                  LV_PART_ITEMS | LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                    LV_PART_ITEMS | LV_STATE_PRESSED);
         lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
     }
 

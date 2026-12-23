@@ -1,6 +1,7 @@
+#define _GNU_SOURCE
 #include "shelf_gallery.h"
 #include "shelf_image.h"
-#include "shelf.h"
+#include "shelf_ui_kit.h"
 #include "shelf_icon.h"
 
 #include "misc/cache/instance/lv_image_cache.h"
@@ -8,43 +9,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
-#define VIEW_MAX_IMAGES 160
-#define VIEW_PATH_MAX 768
+#define VIEW_MAX_IMAGES 240
+#define VIEW_PATH_MAX   768
 
 static lv_obj_t * g_view_root;
 static lv_obj_t * g_view_top;
 static lv_obj_t * g_view_bottom;
 static lv_obj_t * g_view_img;
-static lv_obj_t * g_view_title;
+static lv_obj_t * g_view_err_box;
 static lv_obj_t * g_view_msg;
+static lv_obj_t * g_view_title;
 static lv_obj_t * g_view_counter;
 static lv_obj_t * g_view_meta;
+static lv_obj_t * g_view_prev_btn;
+static lv_obj_t * g_view_next_btn;
 static lv_obj_t * g_view_info;
+static lv_obj_t * g_view_confirm;
+
 static uint16_t * g_view_pixels;
 static lv_image_dsc_t g_view_dsc;
 static int g_view_w;
 static int g_view_h;
-static char g_view_paths[VIEW_MAX_IMAGES][VIEW_PATH_MAX];
+
+static char (*g_view_paths)[VIEW_PATH_MAX];
 static int g_view_count;
 static int g_view_index;
 static bool g_view_chrome = true;
 static bool g_view_ok;
 
-static lv_obj_t * v_obj(lv_obj_t * parent, int x, int y, int w, int h)
-{
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    return o;
-}
-
-static void set_font(lv_obj_t * l, lv_font_t * f)
-{
-    if (f) lv_obj_set_style_text_font(l, f, 0);
-}
+static shelf_gallery_change_cb_t g_change_cb;
+static void * g_change_ud;
 
 static void format_size(uint64_t size, char * out, size_t cap)
 {
@@ -56,6 +54,23 @@ static void format_size(uint64_t size, char * out, size_t cap)
         snprintf(out, cap, "%llu B", (unsigned long long) size);
 }
 
+static void format_mtime(const char * path, char * out, size_t cap)
+{
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || st.st_mtime <= 0) {
+        snprintf(out, cap, "未知");
+        return;
+    }
+    struct tm tmv;
+    if (!localtime_r(&st.st_mtime, &tmv)) {
+        snprintf(out, cap, "未知");
+        return;
+    }
+    snprintf(out, cap, "%04d-%02d-%02d %02d:%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min);
+}
+
 static void view_free_image(void)
 {
     if (g_view_img) lv_image_set_src(g_view_img, NULL);
@@ -65,10 +80,11 @@ static void view_free_image(void)
         g_view_pixels = NULL;
     }
     memset(&g_view_dsc, 0, sizeof(g_view_dsc));
-    g_view_w = g_view_h = 0;
+    g_view_w = 0;
+    g_view_h = 0;
 }
 
-static void close_info_modal(void)
+static void close_info_sheet(void)
 {
     if (g_view_info) {
         lv_obj_delete(g_view_info);
@@ -76,104 +92,97 @@ static void close_info_modal(void)
     }
 }
 
+static void close_delete_confirm(void)
+{
+    if (g_view_confirm) {
+        lv_obj_delete(g_view_confirm);
+        g_view_confirm = NULL;
+    }
+}
+
 static void info_close_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    close_info_modal();
+    close_info_sheet();
 }
 
-static void show_info_modal(const char * path, const shelf_image_info_t * info, bool ok)
+static void show_info_sheet(const char * path, const shelf_image_info_t * info, bool ok)
 {
-    close_info_modal();
+    close_info_sheet();
+    close_delete_confirm();
     if (!g_view_root) return;
-    g_view_info = v_obj(g_view_root, 0, 0, SHELF_W, SHELF_H);
-    lv_obj_add_flag(g_view_info, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_view_info, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_view_info, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(g_view_info, 170, 0);
-    lv_obj_add_event_cb(g_view_info, info_close_cb, LV_EVENT_SHORT_CLICKED, NULL);
-
-    lv_obj_t * card = v_obj(g_view_info, 30, 190, 420, 410);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x1C2436), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, 24, 0);
-    lv_obj_add_event_cb(card, info_close_cb, LV_EVENT_SHORT_CLICKED, NULL);
-
-    lv_obj_t * title = lv_label_create(card);
-    lv_label_set_text(title, "图片信息");
-    set_font(title, g_font_30);
-    lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_obj_set_pos(title, 24, 20);
 
     const char * base = strrchr(path ? path : "", '/');
     base = base ? base + 1 : (path ? path : "");
-    char size[32] = "";
-    format_size(info ? info->file_size : 0, size, sizeof(size));
-    char dims[64] = "解析失败";
-    char orient[96] = "";
-    char note[160] = "";
+
+    char size_str[32] = "未知";
+    format_size(info ? info->file_size : 0, size_str, sizeof(size_str));
+
+    char date_str[32] = "未知";
+    format_mtime(path, date_str, sizeof(date_str));
+
+    char dims_str[64] = "解析失败";
+    char orient_str[80] = "未知";
+    char note_str[160] = "";
     if (info && info->width > 0 && info->height > 0) {
-        snprintf(dims, sizeof(dims), "%d × %d", info->width, info->height);
+        snprintf(dims_str, sizeof(dims_str), "%d × %d px", info->width, info->height);
         int o = info->orientation;
         if (o >= 5 && o <= 8)
-            snprintf(orient, sizeof(orient), "EXIF 方向 %d（已自动旋转显示）", o);
+            snprintf(orient_str, sizeof(orient_str), "EXIF %d（已自动旋转）", o);
         else if (o == 2 || o == 3 || o == 4)
-            snprintf(orient, sizeof(orient), "EXIF 方向 %d（已自动翻转显示）", o);
+            snprintf(orient_str, sizeof(orient_str), "EXIF %d（已自动翻转）", o);
         else
-            snprintf(orient, sizeof(orient), "正常");
-        if (!ok && info->note[0]) snprintf(note, sizeof(note), "说明：%s", info->note);
+            snprintf(orient_str, sizeof(orient_str), "正常");
+        if (!ok && info->note[0]) snprintf(note_str, sizeof(note_str), "%s", info->note);
     } else if (info && info->note[0]) {
-        snprintf(note, sizeof(note), "%s", info->note);
+        snprintf(note_str, sizeof(note_str), "%s", info->note);
     }
 
-    static const char * const keys[] = { "文件名", "格式", "尺寸", "方向", "大小", "文件" };
-    char values[6][512];
-    snprintf(values[0], sizeof(values[0]), "%s", base);
-    snprintf(values[1], sizeof(values[1]), "%s%s",
+    char fmt_str[64];
+    snprintf(fmt_str, sizeof(fmt_str), "%s%s",
              info ? shelf_image_format_name(info->format) : "未知",
              (info && info->progressive) ? "（渐进式）" : "");
-    snprintf(values[2], sizeof(values[2]), "%s", dims);
-    snprintf(values[3], sizeof(values[3]), "%s", orient[0] ? orient : "未知");
-    snprintf(values[4], sizeof(values[4]), "%s", size);
-    snprintf(values[5], sizeof(values[5]), "%s", path ? path : "");
-    for (int i = 0; i < 6; i++) {
-        int y = 76 + i * 42;
-        lv_obj_t * k = lv_label_create(card);
-        lv_label_set_text(k, keys[i]);
-        set_font(k, g_font_12);
-        lv_obj_set_style_text_color(k, lv_color_hex(0x8FA0BE), 0);
-        lv_obj_set_pos(k, 24, y);
-        lv_obj_set_size(k, 72, 20);
-        lv_obj_t * v = lv_label_create(card);
-        lv_label_set_text(v, values[i]);
-        set_font(v, i == 5 ? g_font_12 : g_font_14);
-        lv_label_set_long_mode(v, i == 5 ? LV_LABEL_LONG_MODE_DOTS : LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_set_style_text_color(v, i == 5 ? lv_color_hex(0x9AA6B8) : lv_color_white(), 0);
-        lv_obj_set_pos(v, 104, y);
-        lv_obj_set_size(v, 292, i == 5 ? 20 : 38);
-    }
-    lv_obj_t * status = lv_label_create(card);
-    lv_label_set_text(status, note[0] ? note : (ok ? "解析完成" : "该图片无法解码显示"));
-    set_font(status, g_font_12);
-    lv_obj_set_style_text_color(status, lv_color_hex(ok ? 0x8FE3A8 : 0xFFB4B4), 0);
-    lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(status, 24, 332);
-    lv_obj_set_size(status, 372, 20);
 
-    lv_obj_t * btn = v_obj(card, 284, 356, 112, 40);
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(btn, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(btn, 16, 0);
-    lv_obj_set_style_radius(btn, 14, 0);
-    lv_obj_add_event_cb(btn, info_close_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * bl = lv_label_create(btn);
-    lv_label_set_text(bl, "关闭");
-    set_font(bl, g_font_14);
-    lv_obj_set_style_text_color(bl, lv_color_white(), 0);
-    lv_obj_center(bl);
+    lv_obj_t * card = NULL;
+    g_view_info = shelf_ui_bottom_sheet(g_view_root, 444, true,
+                                        "图片信息", base, info_close_cb, &card);
+    if (!card) return;
+
+    static const char * const keys[6] = {
+        "尺寸", "格式", "文件大小", "修改日期", "方向", "路径"
+    };
+    const char * vals[6] = {
+        dims_str, fmt_str, size_str, date_str, orient_str, path ? path : ""
+    };
+
+    const int row_h = 46;
+    const int base_y = 92;
+    for (int i = 0; i < 6; i++) {
+        int ry = base_y + i * row_h;
+        lv_obj_t * k = shelf_ui_label(card, keys[i], SHELF_FONT_BODY, SHELF_DARK_ON_MUTED);
+        lv_obj_set_pos(k, SHELF_MARGIN_X, ry + 13);
+        lv_obj_set_width(k, 92);
+
+        lv_obj_t * v = shelf_ui_label(card, vals[i],
+                                      (i == 5) ? SHELF_FONT_CAPTION : SHELF_FONT_BODY,
+                                      (i == 5) ? SHELF_DARK_ON_VARIANT : SHELF_DARK_ON_SURFACE);
+        lv_label_set_long_mode(v, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_pos(v, 116, ry + ((i == 5) ? 15 : 13));
+        lv_obj_set_width(v, SHELF_W - 116 - SHELF_MARGIN_X);
+
+        if (i < 5) {
+            shelf_ui_divider(card, SHELF_MARGIN_X, ry + row_h - 1, SHELF_CONTENT_W, true);
+        }
+    }
+
+    /* Compact decode status chip at bottom of sheet */
+    int chip_y = base_y + 6 * row_h + 14;
+    uint32_t chip_bg = ok ? 0x1D3329 : 0x3D2020;
+    uint32_t chip_fg = ok ? 0x8DE0B2 : 0xF5A4A4;
+    const char * status_txt = note_str[0] ? note_str : (ok ? "解析正常" : "此图片无法解码");
+    lv_obj_t * badge = shelf_ui_badge(card, status_txt, chip_bg, chip_fg);
+    lv_obj_set_pos(badge, SHELF_MARGIN_X, chip_y);
 }
 
 static void view_info_cb(lv_event_t * e)
@@ -183,7 +192,111 @@ static void view_info_cb(lv_event_t * e)
     shelf_image_info_t info;
     memset(&info, 0, sizeof(info));
     bool probed = shelf_image_probe(g_view_paths[g_view_index], &info);
-    show_info_modal(g_view_paths[g_view_index], probed ? &info : NULL, g_view_ok);
+    show_info_sheet(g_view_paths[g_view_index], probed ? &info : NULL, g_view_ok);
+}
+
+static void view_load_index(int index);
+
+static void view_close_internal(void)
+{
+    close_info_sheet();
+    close_delete_confirm();
+    view_free_image();
+    if (g_view_root) {
+        lv_obj_delete(g_view_root);
+        g_view_root = NULL;
+    }
+    g_view_top = NULL;
+    g_view_bottom = NULL;
+    g_view_img = NULL;
+    g_view_err_box = NULL;
+    g_view_msg = NULL;
+    g_view_title = NULL;
+    g_view_counter = NULL;
+    g_view_meta = NULL;
+    g_view_prev_btn = NULL;
+    g_view_next_btn = NULL;
+    free(g_view_paths);
+    g_view_paths = NULL;
+    g_view_count = 0;
+    g_view_index = 0;
+    g_view_ok = false;
+}
+
+static void delete_cancel_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_delete_confirm();
+}
+
+static void delete_confirm_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_delete_confirm();
+    if (!g_view_root || g_view_index < 0 || g_view_index >= g_view_count) return;
+
+    char target[VIEW_PATH_MAX];
+    snprintf(target, sizeof(target), "%s", g_view_paths[g_view_index]);
+    if (unlink(target) != 0) {
+        shelf_log("gallery: failed to delete %s", target);
+        return;
+    }
+    shelf_log("gallery: deleted %s", target);
+
+    for (int i = g_view_index; i + 1 < g_view_count; i++) {
+        memcpy(g_view_paths[i], g_view_paths[i + 1], VIEW_PATH_MAX);
+    }
+    g_view_count--;
+
+    if (g_change_cb) g_change_cb(g_change_ud);
+
+    if (g_view_count <= 0) {
+        view_close_internal();
+        return;
+    }
+    if (g_view_index >= g_view_count) g_view_index = g_view_count - 1;
+    view_load_index(g_view_index);
+}
+
+static void view_delete_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!g_view_root || g_view_index < 0 || g_view_index >= g_view_count) return;
+    close_info_sheet();
+    close_delete_confirm();
+    const char * path = g_view_paths[g_view_index];
+    const char * base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char body[256];
+    snprintf(body, sizeof(body), "确定要永久删除「%s」吗？此操作无法撤销。", base);
+    g_view_confirm = shelf_ui_confirm_dialog(g_view_root, "删除照片", body,
+                                             "删除", true,
+                                             delete_confirm_cb, delete_cancel_cb, NULL);
+}
+
+static void view_prev_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (g_view_count > 1) view_load_index(g_view_index - 1);
+}
+
+static void view_next_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (g_view_count > 1) view_load_index(g_view_index + 1);
+}
+
+static void view_update_nav_buttons(void)
+{
+    bool multi = g_view_count > 1;
+    if (g_view_prev_btn) {
+        if (multi) lv_obj_remove_flag(g_view_prev_btn, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_view_prev_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_view_next_btn) {
+        if (multi) lv_obj_remove_flag(g_view_next_btn, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_view_next_btn, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void view_load_index(int index)
@@ -193,7 +306,10 @@ static void view_load_index(int index)
     if (index >= g_view_count) index = 0;
     g_view_index = index;
     view_free_image();
-    close_info_modal();
+    close_info_sheet();
+    close_delete_confirm();
+    view_update_nav_buttons();
+
     const char * path = g_view_paths[g_view_index];
     const char * base = strrchr(path, '/');
     base = base ? base + 1 : path;
@@ -206,7 +322,7 @@ static void view_load_index(int index)
     int w = 0, h = 0;
     bool ok = shelf_image_decode_fit(path, SHELF_W, SHELF_H, &px, &w, &h);
     g_view_ok = ok && px != NULL;
-    if (ok && px) {
+    if (g_view_ok) {
         g_view_pixels = px;
         g_view_w = w;
         g_view_h = h;
@@ -226,7 +342,7 @@ static void view_load_index(int index)
         lv_obj_set_pos(g_view_img, x, y);
         lv_obj_set_size(g_view_img, w, h);
         lv_obj_remove_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
-        if (g_view_msg) lv_obj_add_flag(g_view_msg, LV_OBJ_FLAG_HIDDEN);
+        if (g_view_err_box) lv_obj_add_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
         if (g_view_msg) {
@@ -235,14 +351,14 @@ static void view_load_index(int index)
                      (probed && info.note[0]) ? "\n" : "",
                      (probed && info.note[0]) ? info.note : "");
             lv_label_set_text(g_view_msg, msg);
-            lv_obj_remove_flag(g_view_msg, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(g_view_msg);
         }
+        if (g_view_err_box) lv_obj_remove_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
     }
 
-    char counter[32], meta[96];
+    char counter[32], meta[112];
     snprintf(counter, sizeof(counter), "%d / %d", g_view_index + 1, g_view_count);
     if (g_view_counter) lv_label_set_text(g_view_counter, counter);
+
     if (probed && info.width > 0) {
         char sz[32];
         format_size(info.file_size, sz, sizeof(sz));
@@ -251,38 +367,21 @@ static void view_load_index(int index)
     } else if (probed) {
         snprintf(meta, sizeof(meta), "%s", shelf_image_format_name(info.format));
     } else {
-        snprintf(meta, sizeof(meta), "无法解析");
+        snprintf(meta, sizeof(meta), "无法解析元信息");
     }
     if (g_view_meta) lv_label_set_text(g_view_meta, meta);
-    shelf_log("gallery: view %s %s", path, ok ? "ok" : "failed");
-}
-
-static void view_close(void)
-{
-    if (g_view_info) {
-        lv_obj_delete(g_view_info);
-        g_view_info = NULL;
-    }
-    view_free_image();
-    if (g_view_root) {
-        lv_obj_delete(g_view_root);
-        g_view_root = NULL;
-    }
-    g_view_top = g_view_bottom = g_view_img = g_view_title = g_view_msg = NULL;
-    g_view_counter = g_view_meta = NULL;
-    g_view_count = 0;
-    g_view_index = 0;
-    g_view_ok = false;
+    shelf_log("gallery: view %s %s", path, g_view_ok ? "ok" : "failed");
 }
 
 static void view_back_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    view_close();
+    view_close_internal();
 }
 
 static void view_gesture_cb(lv_event_t * e)
 {
+    if (g_view_info || g_view_confirm) return;
     lv_indev_t * indev = lv_event_get_indev(e);
     if (!indev || g_view_count <= 1) return;
     lv_dir_t dir = lv_indev_get_gesture_dir(indev);
@@ -293,7 +392,7 @@ static void view_gesture_cb(lv_event_t * e)
 static void view_tap_cb(lv_event_t * e)
 {
     if (lv_event_get_code(e) != LV_EVENT_SHORT_CLICKED) return;
-    if (g_view_info) return;
+    if (g_view_info || g_view_confirm) return;
     g_view_chrome = !g_view_chrome;
     if (g_view_chrome) {
         if (g_view_top) lv_obj_remove_flag(g_view_top, LV_OBJ_FLAG_HIDDEN);
@@ -307,10 +406,14 @@ static void view_tap_cb(lv_event_t * e)
 void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
 {
     if (!paths || count <= 0) return;
-    view_close();
+    if (!g_shelf_styles.initialized) shelf_theme_init();
+    view_close_internal();
+
     if (count > VIEW_MAX_IMAGES) count = VIEW_MAX_IMAGES;
     if (index < 0) index = 0;
     if (index >= count) index = count - 1;
+    g_view_paths = (char (*)[VIEW_PATH_MAX]) calloc((size_t) count, VIEW_PATH_MAX);
+    if (!g_view_paths) return;
     int wanted = index;
     int mapped = -1;
     for (int i = 0; i < count; i++) {
@@ -320,16 +423,20 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
         if (i == wanted) mapped = g_view_count;
         g_view_count++;
     }
-    if (g_view_count == 0) return;
+    if (g_view_count == 0) {
+        free(g_view_paths);
+        g_view_paths = NULL;
+        return;
+    }
     if (mapped < 0) mapped = 0;
     if (mapped >= g_view_count) mapped = g_view_count - 1;
     g_view_index = mapped;
 
-    g_view_root = v_obj(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
+    /* Solid Warm Obsidian (#141312) immersion backdrop — zero banding */
+    g_view_root = shelf_ui_box(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
+    lv_obj_add_style(g_view_root, &g_shelf_styles.page_dark, 0);
     lv_obj_add_flag(g_view_root, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(g_view_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(g_view_root, lv_color_hex(0x05070C), 0);
-    lv_obj_set_style_bg_opa(g_view_root, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(g_view_root, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(g_view_root, view_gesture_cb, LV_EVENT_GESTURE, NULL);
     lv_obj_add_event_cb(g_view_root, view_tap_cb, LV_EVENT_SHORT_CLICKED, NULL);
 
@@ -337,78 +444,84 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
     lv_obj_clear_flag(g_view_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
 
-    g_view_msg = lv_label_create(g_view_root);
-    lv_label_set_text(g_view_msg, "");
-    set_font(g_view_msg, g_font_18 ? g_font_18 : g_font_14);
-    lv_obj_set_style_text_color(g_view_msg, lv_color_hex(0xC6D0E0), 0);
+    /* Centered error state */
+    g_view_err_box = shelf_ui_box(g_view_root, 40, 300, 400, 180);
+    lv_obj_clear_flag(g_view_err_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t * err_badge = shelf_ui_box(g_view_err_box, (400 - 64) / 2, 0, 64, 64);
+    lv_obj_add_style(err_badge, &g_shelf_styles.btn_icon_dark, 0);
+    lv_obj_set_style_radius(err_badge, 32, 0);
+    shelf_ui_icon(err_badge, "broken_image", 18, 18, 28, SHELF_DARK_ON_VARIANT);
+    g_view_msg = shelf_ui_label(g_view_err_box, "", SHELF_FONT_BODY_LG, SHELF_DARK_ON_VARIANT);
     lv_obj_set_style_text_align(g_view_msg, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(g_view_msg, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(g_view_msg, 40, 330);
-    lv_obj_set_size(g_view_msg, 400, 140);
-    lv_obj_add_flag(g_view_msg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(g_view_msg, 0, 82);
+    lv_obj_set_width(g_view_msg, 400);
 
-    g_view_top = v_obj(g_view_root, 0, 0, SHELF_W, 108);
-    lv_obj_set_style_bg_color(g_view_top, lv_color_hex(0x05070C), 0);
-    lv_obj_set_style_bg_opa(g_view_top, 190, 0);
+    /* Translucent Top HUD */
+    g_view_top = shelf_ui_box(g_view_root, 0, 0, SHELF_W, 96);
+    lv_obj_set_style_bg_color(g_view_top, lv_color_hex(SHELF_DARK_CANVAS), 0);
+    lv_obj_set_style_bg_opa(g_view_top, 204, 0);
+    lv_obj_clear_flag(g_view_top, LV_OBJ_FLAG_CLICKABLE);
+    shelf_ui_divider(g_view_top, 0, 95, SHELF_W, true);
 
-    lv_obj_t * back = v_obj(g_view_top, 16, 32, 48, 48);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(back, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(back, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(back, 14, 0);
-    lv_obj_set_style_bg_opa(back, 28, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(back, 24, 0);
-    lv_obj_add_event_cb(back, view_back_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    shelf_icon_create(back, "arrow_back", 12, 12, 24);
+    shelf_ui_button(g_view_top, SHELF_MARGIN_X, 32, SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                    SHELF_BTN_ICON_DARK, "arrow_back", NULL, view_back_cb, NULL);
 
-    g_view_title = lv_label_create(g_view_top);
-    lv_label_set_text(g_view_title, "");
-    set_font(g_view_title, g_font_18 ? g_font_18 : g_font_14);
+    /* Subtle filename + index inside fullscreen HUD only */
+    g_view_title = shelf_ui_label(g_view_top, "", SHELF_FONT_BODY, SHELF_DARK_ON_SURFACE);
     lv_label_set_long_mode(g_view_title, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_color(g_view_title, lv_color_white(), 0);
-    lv_obj_set_pos(g_view_title, 94, 46);
-    lv_obj_set_size(g_view_title, 286, 24);
+    lv_obj_set_pos(g_view_title, 80, 35);
+    lv_obj_set_width(g_view_title, 232);
 
-    lv_obj_t * info = v_obj(g_view_top, 392, 38, 68, 42);
-    lv_obj_add_flag(info, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(info, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_bg_color(info, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(info, 14, 0);
-    lv_obj_set_style_radius(info, 14, 0);
-    lv_obj_add_event_cb(info, view_info_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * il = lv_label_create(info);
-    lv_label_set_text(il, "信息");
-    set_font(il, g_font_12);
-    lv_obj_set_style_text_color(il, lv_color_white(), 0);
-    lv_obj_center(il);
+    g_view_counter = shelf_ui_label(g_view_top, "", SHELF_FONT_CAPTION, SHELF_DARK_ON_VARIANT);
+    lv_obj_set_pos(g_view_counter, 80, 58);
+    lv_obj_set_width(g_view_counter, 140);
 
-    g_view_bottom = v_obj(g_view_root, 0, 728, SHELF_W, 72);
-    lv_obj_set_style_bg_color(g_view_bottom, lv_color_hex(0x05070C), 0);
-    lv_obj_set_style_bg_opa(g_view_bottom, 190, 0);
+    /* Info pill button — preserves exact "信息" direct child label for gallery-info preview hook */
+    lv_obj_t * info_btn = shelf_ui_box(g_view_top, 320, 34, 84, 44);
+    lv_obj_add_style(info_btn, &g_shelf_styles.btn_icon_dark, 0);
+    lv_obj_add_style(info_btn, &g_shelf_styles.pressed_dark, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(info_btn, SHELF_RAD_PILL, 0);
+    lv_obj_add_flag(info_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(info_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(info_btn, view_info_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    shelf_ui_icon(info_btn, "info", 12, 13, 18, SHELF_DARK_ON_SURFACE);
+    lv_obj_t * info_lbl = shelf_ui_label(info_btn, "信息", SHELF_FONT_BODY, SHELF_DARK_ON_SURFACE);
+    lv_obj_set_pos(info_lbl, 36, 13);
 
-    g_view_counter = lv_label_create(g_view_bottom);
-    lv_label_set_text(g_view_counter, "");
-    set_font(g_view_counter, g_font_14);
-    lv_obj_set_style_text_color(g_view_counter, lv_color_white(), 0);
-    lv_obj_set_pos(g_view_counter, 24, 24);
-    lv_obj_set_size(g_view_counter, 64, 22);
+    /* Delete button */
+    shelf_ui_button(g_view_top, 416, 34, 44, 44,
+                    SHELF_BTN_ICON_DARK, "delete", NULL, view_delete_cb, NULL);
 
-    lv_obj_t * hint = lv_label_create(g_view_bottom);
-    lv_label_set_text(hint, "左右滑动切换 · 点击隐藏");
-    set_font(hint, g_font_12);
-    lv_obj_set_style_text_color(hint, lv_color_hex(0x7F8A9D), 0);
-    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(hint, 94, 26);
-    lv_obj_set_size(hint, 190, 18);
+    /* Translucent Bottom HUD with Prev / Next and metadata */
+    g_view_bottom = shelf_ui_box(g_view_root, 0, SHELF_H - 88, SHELF_W, 88);
+    lv_obj_set_style_bg_color(g_view_bottom, lv_color_hex(SHELF_DARK_CANVAS), 0);
+    lv_obj_set_style_bg_opa(g_view_bottom, 210, 0);
+    lv_obj_clear_flag(g_view_bottom, LV_OBJ_FLAG_CLICKABLE);
+    shelf_ui_divider(g_view_bottom, 0, 0, SHELF_W, true);
 
-    g_view_meta = lv_label_create(g_view_bottom);
-    lv_label_set_text(g_view_meta, "");
-    set_font(g_view_meta, g_font_12);
+    g_view_prev_btn = shelf_ui_button(g_view_bottom, SHELF_MARGIN_X, 20,
+                                      SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                                      SHELF_BTN_ICON_DARK, "chevron_left", NULL,
+                                      view_prev_cb, NULL);
+
+    g_view_next_btn = shelf_ui_button(g_view_bottom, SHELF_W - SHELF_MARGIN_X - SHELF_TOUCH_MIN, 20,
+                                      SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                                      SHELF_BTN_ICON_DARK, "chevron_right", NULL,
+                                      view_next_cb, NULL);
+
+    g_view_meta = shelf_ui_label(g_view_bottom, "", SHELF_FONT_BODY, SHELF_DARK_ON_SURFACE);
     lv_label_set_long_mode(g_view_meta, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_align(g_view_meta, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_color(g_view_meta, lv_color_hex(0x9AA6B8), 0);
-    lv_obj_set_pos(g_view_meta, 290, 26);
-    lv_obj_set_size(g_view_meta, 170, 18);
+    lv_obj_set_style_text_align(g_view_meta, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(g_view_meta, 80, 22);
+    lv_obj_set_width(g_view_meta, 320);
+
+    lv_obj_t * hint = shelf_ui_label(g_view_bottom, "左右滑动切换 · 点击隐藏",
+                                     SHELF_FONT_CAPTION, SHELF_DARK_ON_MUTED);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(hint, 80, 48);
+    lv_obj_set_width(hint, 320);
 
     g_view_chrome = true;
     lv_obj_move_foreground(g_view_root);
@@ -418,4 +531,15 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
 bool shelf_gallery_viewer_is_open(void)
 {
     return g_view_root != NULL;
+}
+
+void shelf_gallery_close_viewer(void)
+{
+    view_close_internal();
+}
+
+void shelf_gallery_set_change_cb(shelf_gallery_change_cb_t cb, void * user_data)
+{
+    g_change_cb = cb;
+    g_change_ud = user_data;
 }
