@@ -2,16 +2,16 @@
 
 # SonaOS 设计系统 — 触感声学材质（Tactile Acoustic Material）
 
-**Tactile Acoustic Material** 是 SonaOS 的冻结版设计语言（`src/shelf_theme.h` + `src/shelf_ui_kit.h`），将博朗（Braun）工业仪器的清晰秩序与 Material 3 Expressive 的温润质感相结合，专门针对 **480×800、16 位 RGB565、无独立 GPU** 的便携触控硬件打磨。
+**Tactile Acoustic Material** 是 SonaOS v3 可实时热切换的设计语言（`src/shelf_theme.h` + `src/shelf_ui_kit.h`），将博朗（Braun）工业仪器的清晰秩序与 Material 3 Expressive 的温润质感相结合，专门针对 **480×800、16 位 RGB565、无独立 GPU** 的便携触控硬件打磨。
 
 ---
 
 ## 1. 设计理念
 
-1. **日光工作室优先（Acoustic Daylight Studio）**：日常工作界面（桌面、音乐曲库、设置、文件、时钟、记事、计算器、图库网格）统一使用温润纸感与陶瓷浅色表面（`#F8F7F4` 画布、`#FFFFFF` 陶瓷白卡片、`#EFECE6` 暖石底面），确保户外日光下清晰易读。
-2. **克制的深色沉浸（Warm Obsidian）**：暖曜石深色（`#141312`）仅用于媒体沉浸场景——音乐正在播放页（WPS）、全屏看图器与 EXIF 信息浮层、以及锁屏界面，使封面与照片自然浮现、无视觉眩光。
-3. **无阴影的物理层次**：在无 GPU 的 MIPS32 处理器上，软件高斯阴影既消耗帧时间又容易在 RGB565 上产生色带。层级关系完全依靠阶梯式表面明度、`1 px` 精细描边（`#E5E1D9`）、克制的圆角（`16–28 px`）以及干脆的按压态反馈来建立。
-4. **单手掌机人机工程**：交互控件默认满足 `48 px` 触控热区（`SHELF_TOUCH_MIN`，底线 `44 px`），严格避让边缘手势区与底部导航条，文本输入弹窗自动避开 `438 px` 软键盘区域。
+1. **实时可切换的声学表面**：全部 `SHELF_COL_*` 令牌均通过单一静态活跃调色板（`shelf_theme_active()`）动态解析，支持在 **声学暖白（Acoustic Daylight）**、**暗夜黑曜（Obsidian Night）**、**墨玉青黛（Deep Studio）** 与 **羊皮纸（Warm Paper）** 四套预设、五种强调色及 `/opt/shelf/theme.cfg` 自定义色表间 **零堆内存实时热切**。
+2. **克制的深色沉浸（Warm Obsidian）**：暖曜石深色（`SHELF_DARK_*`，`#141312`）始终锚定在媒体沉浸场景——音乐正在播放页（WPS）、全屏看图器与 EXIF 信息浮层、以及锁屏界面，使封面与照片在任意全局主题下都自然浮现、无眩光干扰。
+3. **无阴影的物理层次**：在无 GPU 的 MIPS32 处理器上，软件高斯阴影既消耗帧时间又容易在 RGB565 上产生色带。层级关系完全依靠阶梯式表面明度、`1 px` 精细描边、克制的圆角（`16–28 px`）以及触感微反馈（`+2 px` 按压下沉与外环）来建立。
+4. **单手掌机人机工程**：交互控件默认满足 `48 px` 触控热区（`SHELF_TOUCH_MIN`，底线 `44 px`），遵守全应用边缘手势安全区与 IME 输入法优先防误触规则，并通过避指悬浮读数镜确保 3 英寸小屏精确调参不遮挡视线。
 
 ---
 
@@ -93,7 +93,20 @@
 | `SHELF_DARK_PRIMARY_CONTAINER` | `#3D231C` | 深色柔和激活胶囊 |
 | `HOME_INDICATOR_DARK`（`shelf_ui.c`） | `#F5F3EE` | 深色沉浸界面上的底部 Home 指示条 |
 
-运行时还提供 `g_shelf_palette_light` 与 `g_shelf_palette_dark` 两个 `shelf_palette_t` 结构化描述表；如需在代码中生成无透明通道的混色，可直接调用 `shelf_color_mix_hex(fg, bg, fg_pct)`。
+运行时保留 `g_shelf_palette_light` 与 `g_shelf_palette_dark` 作为基准参考表，而实际渲染统一读取 `shelf_theme_active()`（所有 `SHELF_COL_*` 宏均展开为 `shelf_theme_active()->...`）；如需生成无透明通道的预混色，可调用 `shelf_color_mix_hex(fg, bg, fg_pct)`。
+
+### 2.3 实时多主题引擎：4 预设、5 强调色与 `theme.cfg`（v3.0）
+
+| 预设（`preset=`） | 名称 | 明暗 | 页面画布 | 卡片表面 | 主文字墨色 | 抽屉磨砂着色 |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| `daylight` | 声学暖白 | 日间 | `#F8F7F4` | `#FFFFFF` | `#181715` | `#F5F3EE`（`76%`，压暗 `0%`） |
+| `obsidian` | 暗夜黑曜 | 暗夜 | `#121110` | `#1C1A18` | `#F4F1EB` | `#141312`（`68%`，压暗 `30%`） |
+| `studio` | 墨玉青黛 | 暗夜 | `#0F1619` | `#172226` | `#ECF2F4` | `#0F1619`（`70%`，压暗 `28%`） |
+| `paper` | 羊皮纸 | 日间 | `#F4EDE0` | `#FBF7EF` | `#241E16` | `#EFE7D8`（`76%`，压暗 `0%`） |
+
+**5 种精选强调色（`accent=`）**：`terracotta` 陶土红（浅 `#C84B31` / 深 `#E8684C`）、`teal` 青黛绿（`#2A7B6F` / `#42A899`）、`amber` 琥珀金（`#B87314` / `#E39C38`）、`indigo` 黛青蓝（`#3E5C9A` / `#6B8FD6`）、`sage` 鼠尾草（`#4A7C59` / `#6EA87F`）。
+
+**TF 卡自定义覆写（`/opt/shelf/theme.cfg`）**：支持按需覆写 `preset`、`accent`、`is_dark`、`canvas`、`wallpaper_base`、`wallpaper_ring`、`surface_card`、`surface_low`、`surface_container`、`surface_high`、`on_surface`、`on_surface_variant`、`on_surface_muted`、`primary`、`secondary`、`outline`、`outline_subtle`、`blur_tint_rgb`、`blur_tint_pct`、`blur_darken_pct`。调用 `shelf_theme_apply()` 后引擎自动派生容器色与不透明选中行底色，原地重绑全局 `g_shelf_styles`（零堆内存分配），递增 `shelf_theme_generation()` 并通过 `shelf_svc_notify_theme_changed()` 广播全系统视图刷新。
 
 ---
 
@@ -137,7 +150,7 @@ flowchart TD
     Z1 --> Z2 --> Z3 --> Z4 --> Z5
 ```
 
-> **红线约定**：应用内任何可点击控件底部均不得越过 `y = 754`（`SHELF_HOME_SAFE_Y`）。`y = 756..800` 归属系统 Home 指示条点击区，`y > 748`（`EDGE_BOTTOM_MIN_Y`）与 `y < 36`（`EDGE_TOP_MAX_Y`）保留给系统边缘手势。
+> **红线约定**：应用内任何可点击控件底部均不得越过 `y = 754`（`SHELF_HOME_SAFE_Y`）。`y = 756..800` 归属系统 Home 指示条（`EDGE_BOTTOM_DRAG_Y = 770` 且内置 IME 优先防误触），`y < 36`（`EDGE_TOP_MAX_Y`）通过全局 `indev->read_cb` 钩子支持在所有应用内下拉控制中心，`y = 52..106` 为单实例全局音量 HUD（`312×54`）悬浮区。
 
 ---
 
@@ -207,9 +220,17 @@ HiBy R1 屏幕为纯软件渲染的 16 位 RGB565（红 5 位、绿 6 位、蓝 
 - `shelf_ui_confirm_dialog()`：在 `g_shelf_styles.scrim`（`opa 145`）上居中展示 `392×224` 陶瓷白卡片，取消键固定使用暖石底（`SHELF_BTN_SECONDARY`）确保边界清晰，确认键支持 `FILLED` 或 `DESTRUCTIVE`。
 - `shelf_ui_input_dialog()`：锚定在视口上半区（`y = 112`，高 `224 px`），确保输入框与确认/取消键完全避开 `438 px` 拼音软键盘。
 - `shelf_ui_bottom_sheet()`：全宽顶部 `28 px` 圆角抽屉（支持浅色/暖曜石深色），内置拖动手柄、标题/副标题、关闭按钮及 `shelf_anim_sheet_enter()` 滑入动画。
-- **动效节奏常量**：`SHELF_ANIM_MICRO_MS`（`120 ms` 开关滑块）、`SHELF_ANIM_TAB_MS`（`160 ms` 分段胶囊与 `shelf_anim_page_fade()`）、`SHELF_ANIM_SHEET_MS`（`210 ms` 抽屉/弹窗/输入法）、`SHELF_ANIM_ZOOM_MS`（`240 ms` 应用启停缩放）。辅助函数：`shelf_anim_move_x()`、`shelf_anim_move_y()`、`shelf_anim_opa()`。
+- **动效节奏与曲线常量**：`SHELF_ANIM_MICRO_MS`（`120 ms` 开关/悬浮镜淡入淡出）、`SHELF_ANIM_TAB_MS` / `SHELF_ANIM_COLLAPSE_MS`（`160 ms`）、`SHELF_ANIM_SLIDE_MS`（`180 ms` 方向标签滑动与 Push/Pop）、`SHELF_ANIM_SHEET_MS`（`210 ms` 抽屉/弹窗/输入法）、`SHELF_ANIM_SPRING_MS` / `SHELF_ANIM_ZOOM_MS`（`240 ms` Q 弹回弹与应用缩放）。内置 4 种曲线（`shelf_anim_curve_t`）：`SHELF_CURVE_EASE_OUT`、`SHELF_CURVE_EASE_IN_OUT`、`SHELF_CURVE_SPRING`（约 8% 过冲）与 `SHELF_CURVE_SPRING_SOFT`（约 4% 柔和贝塞尔回落）。
 
-### 5.6 标准组件编写示例
+### 5.6 v3.0 触感动效、可折叠页头、滑动切歌卡与悬浮读数镜
+
+- **方向滑动与 Push/Pop**：`shelf_anim_page_slide()`、`shelf_anim_push_in()` 与 `shelf_anim_pop_out()` 仅通过 `translate_x`（默认 `120 px` 紧凑位移）完成入场，彻底避开高开销的全屏半透明合成层；`shelf_anim_slider_to()` 驱动均衡器一键电动平滑复位。
+- **可折叠悬浮页头（`shelf_collapsible_header_t`）**：`shelf_ui_collapsible_init()` 联动滚动列表、大标题与悬浮搜索/面包屑栏，随滚动平滑收起标题、钉住顶部不透明挡板与 `1 px` 细线，并提供点顶回滚；内置整数脏检查（`last_offset`），钉住后继续滚动零额外开销。
+- **交互式滑动切歌卡（`shelf_swipe_deck_t`）**：`shelf_ui_swipe_deck_attach()` 提供纯整数阻尼橡皮筋（`shelf_motion_rubber_band()`）与方向锁轴（`shelf_motion_lock_axis()`），在音乐主卡、迷你播放条、播放页（WPS）、控制中心播控卡与锁屏中横向拖拽即可露出背后磨砂玻璃下一曲/上一曲预显（`SHELF_SWIPE_STYLE_GLASS_LIGHT` / `GLASS_DARK` / `DISMISS`）。
+- **避指悬浮读数与键帽放大镜（`shelf_drag_bubble_t`）**：`shelf_ui_drag_bubble_init()` 统一渲染参数胶囊（`SHELF_BUBBLE_VALUE`：GEQ/PEQ/MSEB dB、播放页进度时间、音量/亮度）与 `48×56` 陶瓷键帽弹窗（`SHELF_BUBBLE_KEYCAP`：3 寸小屏输入法按键放大），稳定锚定在手指上方。
+- **触感微反馈**：`shelf_ui_add_tactile()` 为控件附加零分配按压态（`SHELF_TACTILE_NUDGE`、`SHELF_TACTILE_ICON_RING`、`SHELF_TACTILE_PULSE_LIGHT`、`SHELF_TACTILE_PULSE_DARK`）。
+
+### 5.7 标准组件编写示例
 
 ```c
 #include "shelf_ui_kit.h"

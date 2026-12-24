@@ -221,12 +221,41 @@ All configuration files reside under `$SHELF_ROOT` (`/opt/shelf` on device) and 
 | `keys.cfg` | `shelf_keys.c` | Key=value: `<power\|play\|next\|vol_up\|vol_down>_{tap,double,hold}=<action>`, `screen_off_vol`, `screen_off_play` |
 | `power.cfg` | `shelf_power.c` | Key=value: `auto_screen_off_sec` (default `60`), `idle_shutdown_min` (default `30`) |
 | `display.cfg` | `shelf_power.c` | Key=value: `brightness` (`5..100`, debounced 800 ms) |
+| `theme.cfg` | `shelf_theme.c` | Key=value: `preset` (`daylight\|obsidian\|studio\|paper`), `accent` (`terracotta\|teal\|amber\|indigo\|sage`), plus optional hex token overrides (`canvas`, `surface_card`, `on_surface`, `primary`, `secondary`, `outline*`, `blur_tint_rgb/pct`, `blur_darken_pct`, `is_dark`) |
 | `data/notify/` | `shelf_notify.c` | One atomic JSON file per notification (`<app_id>__<key>.json` or `<app_id>__<ts>-<pid>-<seq>.json`) containing `app_id`, `key`, `title`, `body`, `priority` (`0..2`), `timestamp` |
 | `data/<app_id>/` | `shelf_storage.c` | Private per-app storage (e.g. `data/notes/`, `data/bluetooth/`, `data/wifi/`) |
 
 ---
 
-## 4. 64 MB RAM Engineering Architecture
+## 4. Service Bus, Edge Gestures & HiBy R1 Hardware Hardening (v3.0)
+
+### 4.1 First-Principles Service Bus (`src/shelf_services.h/.c`)
+
+To eliminate circular `extern` dependencies between built-in apps and `shelf_ui.c`, `shelf_services` provides a zero-heap runtime service bus initialized once via `shelf_svc_register_shell()`:
+
+- **Shell Operations**: Routes `shelf_svc_toast()`, `shelf_svc_volume_hud()`, `shelf_svc_screen_off()`, `shelf_svc_open_app()`, `shelf_svc_open_settings()`, and `shelf_svc_take_pending_subpage()` without direct shell headers.
+- **Single-Slot Back Handler & Static Registries**: Manages active foreground back consumption (`shelf_svc_set_back_handler()` / `shelf_svc_dispatch_back()`), a static background-tick array (`SHELF_SVC_MAX_BG_TICKS = 8`), and a static live theme-change listener array (`SHELF_SVC_MAX_THEME_CBS = 16`, 0 heap allocations).
+- **Single-Point `stat()`-Cached IPC Readers**: `shelf_svc_music_state()` and `shelf_svc_audio_state()` track `(st_dev, st_ino, st_size, st_mtime)` on `/tmp/shelfd.state` and `/tmp/shelf-audiod.state`, skipping file open/parse whenever the atomic snapshot has not changed.
+
+### 4.2 Global `indev->read_cb` Edge Gestures & Global Volume HUD (`src/shelf_ui.c`)
+
+- **Pointer Interception Hook (`pointer_hook_t`)**: Wraps each pointer `lv_indev_t`'s `read_cb` (up to `MAX_POINTER_HOOKS = 4`) so edge gestures work consistently inside every app without per-app wiring:
+  - **Top-Edge Pull-Down**: Opens the Frosted Control & Notification Center from any active app.
+  - **Bottom-Edge Drag Home Bar (`EDGE_BOTTOM_DRAG_Y = 770`)**: Requires distance (`HOME_DRAG_COMMIT_DY = -56 px`) or flick velocity (`HOME_DRAG_FLICK_DY = -28 px`, `HOME_DRAG_FLICK_VY = -450 px/s`) to dismiss, and applies an **IME-first guard** so typing near the bottom row never accidentally closes the active app.
+- **Persistent Global Volume HUD**: Single-instance top overlay pill (`312×54` at `y = 52`, `VOL_HUD_HOLD_MS = 1400 ms`) reused across physical key presses and slider drags with zero runtime allocations and zero dedicated timers; displays mute icon, volume fill, and ear-protection `max_volume` cap tick.
+
+### 4.3 HiBy R1 Framebuffer & Wake Hardening (`src/main_target.c`, `src/shelf_power.c`)
+
+- **Cold-Boot Pan Reset & Double-Buffer Flush**: `fb_prepare_cold_boot()` resets any residual bootloader/splash `xoffset`/`yoffset` via `FBIOPAN_DISPLAY` before `lv_linux_fbdev_set_file()` maps `/dev/fb0`. Immediately after `shelf_ui_init()`, `fb_flush_both_buffers()` synchronously invalidates and renders both front and back pages (`pass = 0..1`) so cold boot never presents a half-black frame.
+- **Post-Unblank Wake Flush Before Backlight-On**: In `shelf_power.c`, `wake_flush_fb_buffers()` renders both `/dev/fb0` pages synchronously *after* `FB_BLANK_UNBLANK` while PWM backlight is still `0`, preventing panel power-on/DMA reset artifacts before illumination.
+- **Evdev Wake Drain & Adaptive Loop Pacing**: On boot and screen-wake transitions, `main_target.c` drains stale kernel `input_event` queues (`drain_evdev_fd()`) and suppresses pressed-finger carryover via `lv_indev_wait_release()`. The main loop adapts touch polling and sleep ceilings dynamically:
+  - Active drag / running animation / `1.5 s` post-wake boost (`WAKE_BOOST_MS = 1500`): `8 ms` touch poll, `2–6 ms` loop sleep.
+  - Screen-on idle: `16 ms` touch poll, `4–16 ms` loop sleep.
+  - Screen-off sleep: `30 ms` touch poll, `5–25 ms` loop sleep (physical key timer at `20 ms` stays responsive).
+
+---
+
+## 5. 64 MB RAM Engineering Architecture
 
 The HiBy R1 exposes ~55 MB total kernel RAM (~19 MB available under typical load) with no GPU. Every subsystem in Shelf is engineered around strict memory ceilings and zero wasted frame renders.
 
@@ -261,8 +290,9 @@ Instead of instantiating one LVGL subtree per library item, all scrollable data 
 
 | View | Module | Widget Pool | Bounded Backing Capacity |
 | :--- | :--- | :--- | :--- |
-| Music Browse (Tracks / Artists / Albums / Folders) | `src/shelf_music_ui.c` | `10` rows (`ROW_POOL_SIZE`) + `6` section headers (`SEC_POOL_SIZE`) | Arbitrary library size (`vlist_entry_t` index array) |
-| Music Playback Queue | `src/shelf_music_ui.c` | `10` rows (`QUEUE_POOL_SIZE`) | Up to `2048` queued tracks (`QUEUE_MAX_ITEMS`) |
+| Music Browse (Tracks / Albums / Folders) | `src/music/music_browse.c` | `10` rows (`MUSIC_ROW_POOL_SIZE`) + `6` section headers (`MUSIC_SEC_POOL_SIZE`) | Arbitrary library size (`music_vlist_entry_t` index array) |
+| 2-Column Artist Album Grid | `src/music/music_browse.c`, `src/music/music_cover.c` | `10` cards (`MUSIC_ARTIST_POOL_SIZE`, `5 rows × 2 cols`) | Bounded `12`-slot `128×128` RGB565 LRU cover cache (`384 KB`) |
+| Music Playback Queue | `src/music/music_queue.c` | `10` rows (`MUSIC_QUEUE_POOL_SIZE`) | Up to `2048` queued tracks (`MUSIC_QUEUE_MAX_ITEMS`) |
 | File Manager | `src/app_files.c` | `12` rows (`FILE_POOL_SLOTS`) | Up to `256` entries per directory (`FILE_MAX_ENTRIES`) |
 | Photo Gallery Grid | `src/app_gallery.c` | `18` tiles (`6 rows × 3 cols`, `158×158` px) | Bounded `24`-slot RGB565 LRU cache (`24 × 49,928 B ≈ 1.14 MiB`), up to `240` images |
 
@@ -304,14 +334,16 @@ Photos and album covers are decoded into tightly bounded RGB565 pixel buffers:
 
 ---
 
-## 5. Source Module Directory Map
+## 6. Source Module Directory Map
 
 | Layer | Files (`src/`) | Responsibility |
 | :--- | :--- | :--- |
-| **Entrypoints & Boot** | `stub/linuxrc.c`, `main_target.c`, `main_preview.c` | Target init stub, device fbdev/evdev main loop, headless host preview & `bench` runner |
-| **Shell & App Runtime** | `shelf.h`, `shelf_ui.c`, `shelf_apps.c`, `shelf_app_api.h`, `shelf_app_registry.c`, `shelf_external_app.h`, `shelf_storage.c`, `shelf_log.c` | Home grid/dock, zoom transitions, app discovery (`app.json`), ELF constructor registry, app storage & logging |
-| **Design System & UI Kit** | `shelf_theme.h/.c`, `shelf_ui_kit.h/.c`, `shelf_pinyin_lut.inc`, `shelf_icon.h/.c`, `shelf_ime.h/.c`, `shelf_drawer.h/.c`, `shelf_notify.h/.c`, `shelf_notify_ui.h/.c`, `shelf_lockscreen.h/.c`, `shelf_blur.h/.c` | Tokens, static styles, shared widgets, Pinyin A–Z scrubber, icon loader, IME deck, Control Center, notifications, lockscreen |
-| **Built-in Apps** | `shelf_music_ui.h/.c`, `shelf_eq_ui.h/.c`, `shelf_fx_ui.h/.c`, `app_settings.c`, `app_files.c`, `app_gallery.c`, `shelf_gallery.h/.c`, `app_clock.c`, `shelf_clock.h/.c`, `app_notes.c`, `shelf_notes.h/.c`, `app_calculator.c`, `calculator_engine.h/.c`, `app_video.c` | All built-in apps registered via `SHELF_APP_REGISTER` |
+| **Entrypoints & Boot** | `stub/linuxrc.c`, `main_target.c`, `main_preview.c` | Target init stub, R1 fbdev/evdev hardened main loop & adaptive pacing, headless host preview & `bench` runner |
+| **Shell, Service Bus & App Runtime** | `shelf.h`, `shelf_ui.c`, `shelf_services.h/.c`, `shelf_apps.c`, `shelf_app_api.h`, `shelf_app_registry.c`, `shelf_external_app.h`, `shelf_storage.c`, `shelf_log.c` | Home grid/dock, global `indev->read_cb` edge gestures, Volume HUD, `stat()`-cached IPC & shell service bus, app registry, storage & logging |
+| **Theme Engine & UI Kit** | `shelf_theme.h/.c`, `shelf_ui_kit.h/.c`, `shelf_pinyin_lut.inc`, `shelf_icon.h/.c`, `shelf_ime.h/.c`, `shelf_drawer.h/.c`, `shelf_notify.h/.c`, `shelf_notify_ui.h/.c`, `shelf_lockscreen.h/.c`, `shelf_blur.h/.c` | Runtime multi-theme engine (`theme.cfg`), static styles, swipe-deck / collapsible headers / drag loupes, Pinyin A–Z scrubber, IME, adaptive Frosted Control Center, notifications & lockscreen |
+| **Music Suite (`src/music/`)** | `shelf_music_ui.h/.c`, `src/music/{music_internal.h,music_cover.c,music_home.c,music_browse.c,music_wps.c,music_queue.c}` | Entry hub + 6-file domain split: 12-slot `384 KB` LRU cover cache, Editorial Home, 2-Col Artist Grid & Detail Gallery, Warm Obsidian WPS, virtualized Queue |
+| **Settings Suite (`src/settings/`)** | `app_settings.c`, `src/settings/{settings_internal.h,settings_audio.c,settings_connect.c,settings_system.c}`, `shelf_eq_ui.h/.c`, `shelf_fx_ui.h/.c` | Root hub & 5-file domain split: Audio/DSP/Music subpages, Wi-Fi/BT/OTG connectivity, Theme Studio/Keys/Lock/Display/About |
+| **Daily Built-in Apps** | `app_files.c`, `app_gallery.c`, `shelf_gallery.h/.c`, `app_clock.c`, `shelf_clock.h/.c`, `app_notes.c`, `shelf_notes.h/.c`, `app_calculator.c`, `calculator_engine.h/.c`, `app_video.c` | Files, Gallery + Viewer, Clock + Timer, Notes, Calculator, Video launcher |
 | **Media & Image Helpers** | `shelf_image.h/.c`, `shelf_cover.h/.c`, `shelf_embedded.h/.c`, `shelf_lyrics.h/.c`, `shelf_artist.h/.c`, `shelf_music_style.h/.c`, `shelf_wps.h/.c` | Bayer-dithered image decoder, album art cache, ID3/FLAC embedded picture extraction, LRC lyrics, multi-artist splitter, Music UI styles |
 | **System Audio Daemon** | `shelf_audiod.c`, `shelf_audioc.h/.c`, `shelf_dsp.h/.c`, `shelf_eq.h/.c`, `shelf_aout.h`, `shelf_aout_tinyalsa.c`, `shelf_aout_null.c` | `shelf-audiod` server, IPC client, biquad EQ/PEQ/MSEB/spatial DSP, TinyALSA & null audio backends |
 | **Music Daemon & Codecs** | `shelf_music.c`, `shelf_audio.h/.c`, `shelf_library.h/.c`, `shelf_tags.h/.c`, `shelf_aiff.h/.c`, `vorbis_decoder.h/.c`, `alac_decoder.h/.c`, `mp4_demux.h/.c`, `aac_decoder.h/.c`, `opus_decoder.h/.c`, `opusfile_alloc.h/.c`, `audio_helpers.h`, `decoder_result.h` | `shelf-musicd` server, FIFO/state client, tag & library scanner, WAV/FLAC/MP3/AIFF/Vorbis/ALAC/AAC/Opus decoders |

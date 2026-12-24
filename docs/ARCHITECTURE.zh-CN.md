@@ -221,12 +221,41 @@ sequenceDiagram
 | `keys.cfg` | `shelf_keys.c` | Key=value：`<power\|play\|next\|vol_up\|vol_down>_{tap,double,hold}=<action>`、`screen_off_vol`、`screen_off_play` |
 | `power.cfg` | `shelf_power.c` | Key=value：`auto_screen_off_sec`（默认 `60`）、`idle_shutdown_min`（默认 `30`） |
 | `display.cfg` | `shelf_power.c` | Key=value：`brightness`（`5..100`，800 ms 防抖落盘） |
+| `theme.cfg` | `shelf_theme.c` | Key=value：`preset`（`daylight\|obsidian\|studio\|paper`）、`accent`（`terracotta\|teal\|amber\|indigo\|sage`）及可选十六进制令牌覆写（`canvas`、`surface_card`、`on_surface`、`primary`、`secondary`、`outline*`、`blur_tint_rgb/pct`、`blur_darken_pct`、`is_dark`） |
 | `data/notify/` | `shelf_notify.c` | 每条通知一个原子 JSON 文件（`<app_id>__<key>.json` 或 `<app_id>__<ts>-<pid>-<seq>.json`），包含 `app_id`、`key`、`title`、`body`、`priority`（`0..2`）、`timestamp` |
 | `data/<app_id>/` | `shelf_storage.c` | 应用私有持久化目录（如 `data/notes/`、`data/bluetooth/`、`data/wifi/`） |
 
 ---
 
-## 4. 64 MB 内存工程架构
+## 4. 服务总线、全局边缘手势与 HiBy R1 硬件加固（v3.0）
+
+### 4.1 第一性原理服务总线（`src/shelf_services.h/.c`）
+
+为彻底消除内置应用与 `shelf_ui.c` 之间的循环 `extern` 耦合，`shelf_services` 在启动时通过 `shelf_svc_register_shell()` 注册一次壳层能力，向全系统提供零堆内存服务总线：
+
+- **壳层能力路由**：统一提供 `shelf_svc_toast()`、`shelf_svc_volume_hud()`、`shelf_svc_screen_off()`、`shelf_svc_open_app()`、`shelf_svc_open_settings()` 与 `shelf_svc_take_pending_subpage()`。
+- **单槽返回拦截与静态注册表**：集中管理前台返回回调（`shelf_svc_set_back_handler()` / `shelf_svc_dispatch_back()`）、固定容量后台定时槽（`SHELF_SVC_MAX_BG_TICKS = 8`）与实时主题变更监听器（`SHELF_SVC_MAX_THEME_CBS = 16`，零堆内存分配）。
+- **单点 `stat()` 缓存 IPC 读取**：`shelf_svc_music_state()` 与 `shelf_svc_audio_state()` 监控 `/tmp/shelfd.state` 与 `/tmp/shelf-audiod.state` 的 `(st_dev, st_ino, st_size, st_mtime)`，文件未变时直接命中缓存，避免多模块重复打开与解析状态文件。
+
+### 4.2 全局 `indev->read_cb` 边缘手势与统一音量 HUD（`src/shelf_ui.c`）
+
+- **指针输入拦截钩子（`pointer_hook_t`）**：在 `lv_indev_t` 的 `read_cb` 层面统一挂钩（最多 `MAX_POINTER_HOOKS = 4`），无需各应用单独接入即可实现系统级手势：
+  - **全应用顶部下拉**：在任意内置应用界面内均可直接下拉呼出磨砂控制与通知中心。
+  - **防误触底部上滑 Home 条（`EDGE_BOTTOM_DRAG_Y = 770`）**：需满足位移（`HOME_DRAG_COMMIT_DY = -56 px`）或快甩速度（`HOME_DRAG_FLICK_DY = -28 px`、`HOME_DRAG_FLICK_VY = -450 px/s`）方可退出，并内置 **IME 输入法优先守卫**，防止打字时误触退回桌面。
+- **常驻单实例全局音量 HUD**：顶部 `312×54` 悬浮胶囊（`y = 52`，`VOL_HUD_HOLD_MS = 1400 ms`），零运行时分配、零常驻定时器，实时展示静音图标、音量进度与护耳 `max_volume` 上限刻度。
+
+### 4.3 HiBy R1 帧缓冲与唤醒专项加固（`src/main_target.c`、`src/shelf_power.c`）
+
+- **冷启动 Pan 复位与双缓冲同步预刷**：`fb_prepare_cold_boot()` 在 LVGL 映射 `/dev/fb0` 前先通过 `FBIOPAN_DISPLAY` 清零引导阶段残留的 `xoffset`/`yoffset`；`shelf_ui_init()` 完成后由 `fb_flush_both_buffers()` 同步重绘前后两页帧缓冲（`pass = 0..1`），杜绝冷启动半黑屏或残余开机图。
+- **唤醒先双刷后亮背光**：`shelf_power.c` 中的 `wake_flush_fb_buffers()` 在 `FB_BLANK_UNBLANK` 之后、PWM 背光仍保持 `0` 时同步双刷 `/dev/fb0` 两页，再点亮背光，彻底根治面板上电/DMA 复位导致的半黑帧与旧帧闪现。
+- **evdev 唤醒清队列与自适应节拍**：启动与亮屏切换时自动排空陈旧的 `input_event`（`drain_evdev_fd()`），对仍按下的手指通过 `lv_indev_wait_release()` 阻断连带点击；主循环按场景动态切换触控采样与休眠上限：
+  - 拖动 / 动画运行中 / 亮屏后 `1.5 s` 提速窗（`WAKE_BOOST_MS = 1500`）：`8 ms` 采样、`2–6 ms` 主循环上限。
+  - 亮屏空闲：`16 ms` 采样、`4–16 ms` 主循环上限。
+  - 息屏待机：`30 ms` 采样、`5–25 ms` 主循环上限（`20 ms` 物理按键定时器保持即时响应）。
+
+---
+
+## 5. 64 MB 内存工程架构
 
 HiBy R1 总内核可用内存约 55 MB（常态可用约 19 MB），且无独立 GPU。Shelf 的每个核心子系统都围绕“严格内存上限 + 零无效重绘”展开设计。
 
@@ -261,8 +290,9 @@ LVGL 对象级局部样式会为每个控件单独分配属性数组。Shelf 在
 
 | 视图 | 所属模块 | 固定控件池 | 数据承载与缓存上界 |
 | :--- | :--- | :--- | :--- |
-| 音乐浏览列表（曲库 / 艺人 / 专辑 / 文件夹） | `src/shelf_music_ui.c` | `10` 个行槽（`ROW_POOL_SIZE`）+ `6` 个分组头（`SEC_POOL_SIZE`） | 任意曲库规模（轻量 `vlist_entry_t` 索引数组） |
-| 音乐播放队列 | `src/shelf_music_ui.c` | `10` 个行槽（`QUEUE_POOL_SIZE`） | 最高 `2048` 首队列（`QUEUE_MAX_ITEMS`） |
+| 音乐浏览列表（曲库 / 专辑 / 文件夹） | `src/music/music_browse.c` | `10` 个行槽（`MUSIC_ROW_POOL_SIZE`）+ `6` 个分组头（`MUSIC_SEC_POOL_SIZE`） | 任意曲库规模（轻量 `music_vlist_entry_t` 索引数组） |
+| 双列艺人专辑网格 | `src/music/music_browse.c`、`src/music/music_cover.c` | `10` 张卡片（`MUSIC_ARTIST_POOL_SIZE`，`5 行 × 2 列`） | 有界 `12` 槽 `128×128` RGB565 LRU 封面缓存（`384 KB`） |
+| 音乐播放队列 | `src/music/music_queue.c` | `10` 个行槽（`MUSIC_QUEUE_POOL_SIZE`） | 最高 `2048` 首队列（`MUSIC_QUEUE_MAX_ITEMS`） |
 | 文件管理器 | `src/app_files.c` | `12` 个行槽（`FILE_POOL_SLOTS`） | 单目录最高 `256` 项（`FILE_MAX_ENTRIES`） |
 | 图库三列瀑布流 | `src/app_gallery.c` | `18` 个缩略图槽（`6 行 × 3 列`，`158×158` px） | 有界 `24` 槽 RGB565 LRU 缓存（`24 × 49,928 B ≈ 1.14 MiB`），最高 `240` 张图片 |
 
@@ -304,14 +334,16 @@ LVGL 对象级局部样式会为每个控件单独分配属性数组。Shelf 在
 
 ---
 
-## 5. 源码模块目录索引
+## 6. 源码模块目录索引
 
 | 层级 | 核心文件（`src/`） | 职责说明 |
 | :--- | :--- | :--- |
-| **入口与引导** | `stub/linuxrc.c`、`main_target.c`、`main_preview.c` | 目标机引导桩、设备端 fbdev/evdev 主循环、宿主机离线预览与 `bench` 压测入口 |
-| **桌面壳层与应用框架** | `shelf.h`、`shelf_ui.c`、`shelf_apps.c`、`shelf_app_api.h`、`shelf_app_registry.c`、`shelf_external_app.h`、`shelf_storage.c`、`shelf_log.c` | 桌面网格与 Dock、缩放转场、应用扫描（`app.json`）、ELF 构造函数注册表、应用私有存储与日志 |
-| **设计系统与 UI 套件** | `shelf_theme.h/.c`、`shelf_ui_kit.h/.c`、`shelf_pinyin_lut.inc`、`shelf_icon.h/.c`、`shelf_ime.h/.c`、`shelf_drawer.h/.c`、`shelf_notify.h/.c`、`shelf_notify_ui.h/.c`、`shelf_lockscreen.h/.c`、`shelf_blur.h/.c` | 设计令牌、全局静态样式、共享控件套件、拼音 A–Z 索引条、图标加载、输入法、控制中心、通知与锁屏 |
-| **内置应用** | `shelf_music_ui.h/.c`、`shelf_eq_ui.h/.c`、`shelf_fx_ui.h/.c`、`app_settings.c`、`app_files.c`、`app_gallery.c`、`shelf_gallery.h/.c`、`app_clock.c`、`shelf_clock.h/.c`、`app_notes.c`、`shelf_notes.h/.c`、`app_calculator.c`、`calculator_engine.h/.c`、`app_video.c` | 全部通过 `SHELF_APP_REGISTER` 注册的进程内内置应用 |
+| **入口与引导** | `stub/linuxrc.c`、`main_target.c`、`main_preview.c` | 目标机引导桩、R1 fbdev/evdev 加固主循环与自适应节拍、宿主机离线预览与 `bench` 压测入口 |
+| **桌面壳层、服务总线与框架** | `shelf.h`、`shelf_ui.c`、`shelf_services.h/.c`、`shelf_apps.c`、`shelf_app_api.h`、`shelf_app_registry.c`、`shelf_external_app.h`、`shelf_storage.c`、`shelf_log.c` | 桌面网格与 Dock、全局 `indev->read_cb` 边缘手势、全局音量 HUD、`stat()` 缓存服务总线、应用注册表、存储与日志 |
+| **主题引擎与 UI 套件** | `shelf_theme.h/.c`、`shelf_ui_kit.h/.c`、`shelf_pinyin_lut.inc`、`shelf_icon.h/.c`、`shelf_ime.h/.c`、`shelf_drawer.h/.c`、`shelf_notify.h/.c`、`shelf_notify_ui.h/.c`、`shelf_lockscreen.h/.c`、`shelf_blur.h/.c` | 实时多主题引擎（`theme.cfg`）、全局静态样式、滑动切歌卡/可折叠页头/悬浮读数镜、拼音 A–Z 索引、输入法、自适应磨砂控制中心、通知与锁屏 |
+| **音乐套件（`src/music/`）** | `shelf_music_ui.h/.c`、`src/music/{music_internal.h,music_cover.c,music_home.c,music_browse.c,music_wps.c,music_queue.c}` | 主控协调器 + 6 文件领域拆分：12 槽 `384 KB` LRU 封面缓存、杂志风主页、双列艺人网格与详情专辑画廊、暖黑曜石播放页、虚拟化队列 |
+| **设置中心（`src/settings/`）** | `app_settings.c`、`src/settings/{settings_internal.h,settings_audio.c,settings_connect.c,settings_system.c}`、`shelf_eq_ui.h/.c`、`shelf_fx_ui.h/.c` | 设置枢纽 + 5 文件领域拆分：音频/DSP/音乐子页、Wi-Fi/蓝牙/OTG 连接页、主题工作室/按键/锁屏/显示/关于页 |
+| **日常内置应用** | `app_files.c`、`app_gallery.c`、`shelf_gallery.h/.c`、`app_clock.c`、`shelf_clock.h/.c`、`app_notes.c`、`shelf_notes.h/.c`、`app_calculator.c`、`calculator_engine.h/.c`、`app_video.c` | 文件管理、图库与大图查看、时钟与计时器、记事、计算器、视频播放器入口 |
 | **媒体与图像工具** | `shelf_image.h/.c`、`shelf_cover.h/.c`、`shelf_embedded.h/.c`、`shelf_lyrics.h/.c`、`shelf_artist.h/.c`、`shelf_music_style.h/.c`、`shelf_wps.h/.c` | Bayer 抖动图像解码、封面缓存、ID3/FLAC 内嵌封面解析、LRC 歌词、多艺人拆分、音乐界面风格 |
 | **系统音频服务** | `shelf_audiod.c`、`shelf_audioc.h/.c`、`shelf_dsp.h/.c`、`shelf_eq.h/.c`、`shelf_aout.h`、`shelf_aout_tinyalsa.c`、`shelf_aout_null.c` | `shelf-audiod` 服务端与客户端、双二阶 EQ/PEQ/MSEB/声场 DSP、TinyALSA 与空输出后端 |
 | **音乐服务与解码器** | `shelf_music.c`、`shelf_audio.h/.c`、`shelf_library.h/.c`、`shelf_tags.h/.c`、`shelf_aiff.h/.c`、`vorbis_decoder.h/.c`、`alac_decoder.h/.c`、`mp4_demux.h/.c`、`aac_decoder.h/.c`、`opus_decoder.h/.c`、`opusfile_alloc.h/.c`、`audio_helpers.h`、`decoder_result.h` | `shelf-musicd` 服务端、FIFO/快照客户端、标签与曲库扫描、WAV/FLAC/MP3/AIFF/Vorbis/ALAC/AAC/Opus 解码器 |

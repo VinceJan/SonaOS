@@ -2,16 +2,16 @@
 
 # SonaOS Design System — Tactile Acoustic Material
 
-**Tactile Acoustic Material** is SonaOS's frozen design language (`src/shelf_theme.h` + `src/shelf_ui_kit.h`), blending Braun industrial clarity with Material 3 Expressive warmth—specifically engineered for a **480×800 16-bit RGB565** pocket touchscreen with no GPU.
+**Tactile Acoustic Material** is SonaOS v3's runtime-switchable design language (`src/shelf_theme.h` + `src/shelf_ui_kit.h`), blending Braun industrial clarity with Material 3 Expressive warmth—specifically engineered for a **480×800 16-bit RGB565** pocket touchscreen with no GPU.
 
 ---
 
 ## 1. Design Philosophy
 
-1. **Acoustic Daylight First**: Primary workspaces (Home, Music library, Settings, Files, Clock, Notes, Calculator, Gallery grid) live on warm paper-and-ceramic surfaces (`#F8F7F4` canvas, `#FFFFFF` porcelain cards, `#EFECE6` stone backdrop) for effortless outdoor legibility and crisp contrast.
-2. **Purposeful Dark Immersion**: **Warm Obsidian** (`#141312`) is reserved exclusively for media-focused immersive contexts—Music Now Playing (WPS), fullscreen Photo Viewer + EXIF sheet, and the Lockscreen—so album art and photography float cleanly without glare.
-3. **Physical Elevation Without Shadows**: On a GPU-less MIPS32 CPU, software blur shadows burn frame budget and band on RGB565. Depth is communicated strictly through stepped surface luminance, `1 px` crisp hairlines (`#E5E1D9`), generous corner radii (`16–28 px`), and tactile press feedback.
-4. **Pocket Ergonomics**: Every interactive control targets a `48 px` touch box (`SHELF_TOUCH_MIN`, floor `44 px`), respects clear edge-gesture safe zones, and keeps text inputs above the `438 px` software IME deck.
+1. **Runtime-Switchable Acoustic Surfaces**: Every `SHELF_COL_*` token resolves through a single static active `shelf_palette_t` (`shelf_theme_active()`). Users switch live with **zero heap allocations** across four curated palettes (**Acoustic Daylight**, **Obsidian Night**, **Deep Studio**, **Warm Paper**), five curated accents, or custom `/opt/shelf/theme.cfg` overrides.
+2. **Purposeful Dark Immersion**: **Warm Obsidian** (`SHELF_DARK_*`, `#141312`) remains anchored for media-focused immersive contexts—Music Now Playing (WPS), fullscreen Photo Viewer + EXIF sheet, and the Lockscreen—so album art and photography float cleanly without glare regardless of the shell preset.
+3. **Physical Elevation Without Shadows**: On a GPU-less MIPS32 CPU, software blur shadows burn frame budget and band on RGB565. Depth is communicated strictly through stepped surface luminance, `1 px` crisp hairlines, generous corner radii (`16–28 px`), and tactile press feedback (`+2 px` micro-nudge & crisp rings).
+4. **Pocket Ergonomics**: Every interactive control targets a `48 px` touch box (`SHELF_TOUCH_MIN`, floor `44 px`), respects global edge-gesture safe zones, shields typing via an IME-first bottom-edge guard, and keeps precision readouts above the finger via floating loupes.
 
 ---
 
@@ -93,7 +93,20 @@
 | `SHELF_DARK_PRIMARY_CONTAINER` | `#3D231C` | Active dark tonal pill |
 | `HOME_INDICATOR_DARK` (`shelf_ui.c`) | `#F5F3EE` | Home pill color over dark immersion views |
 
-Structured runtime descriptors `g_shelf_palette_light` and `g_shelf_palette_dark` (`shelf_palette_t`) expose matching light/dark fields for dual-mode components, and `shelf_color_mix_hex(fg, bg, fg_pct)` computes opaque pre-mixed RGB colors at runtime without alpha compositing.
+Structured runtime descriptors `g_shelf_palette_light` and `g_shelf_palette_dark` (`shelf_palette_t`) expose reference palettes, while `shelf_theme_active()` returns the live active palette (`SHELF_COL_*` macros expand to `shelf_theme_active()->...`). `shelf_color_mix_hex(fg, bg, fg_pct)` computes opaque pre-mixed RGB colors at runtime without alpha compositing.
+
+### 2.3 Runtime Theme Engine: 4 Presets, 5 Accents & `theme.cfg` (v3.0)
+
+| Preset (`preset=`) | Title | Mode | Canvas | Surface Card | Primary Ink | Drawer Blur Tint |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| `daylight` | Acoustic Daylight | Light | `#F8F7F4` | `#FFFFFF` | `#181715` | `#F5F3EE` (`76%`, darken `0%`) |
+| `obsidian` | Obsidian Night | Dark | `#121110` | `#1C1A18` | `#F4F1EB` | `#141312` (`68%`, darken `30%`) |
+| `studio` | Deep Studio | Dark | `#0F1619` | `#172226` | `#ECF2F4` | `#0F1619` (`70%`, darken `28%`) |
+| `paper` | Warm Paper | Light | `#F4EDE0` | `#FBF7EF` | `#241E16` | `#EFE7D8` (`76%`, darken `0%`) |
+
+**5 Curated Accents (`accent=`)**: `terracotta` (`#C84B31` light / `#E8684C` dark), `teal` (`#2A7B6F` / `#42A899`), `amber` (`#B87314` / `#E39C38`), `indigo` (`#3E5C9A` / `#6B8FD6`), and `sage` (`#4A7C59` / `#6EA87F`).
+
+**TF-Card User Overrides (`/opt/shelf/theme.cfg`)**: Any subset of `preset`, `accent`, `is_dark`, `canvas`, `wallpaper_base`, `wallpaper_ring`, `surface_card`, `surface_low`, `surface_container`, `surface_high`, `on_surface`, `on_surface_variant`, `on_surface_muted`, `primary`, `secondary`, `outline`, `outline_subtle`, `blur_tint_rgb`, `blur_tint_pct`, and `blur_darken_pct` can be overridden. Calling `shelf_theme_apply()` rebuilds dependent container/row tints, rebinds all static `g_shelf_styles` in place (zero heap allocations), increments `shelf_theme_generation()`, and notifies registered listeners via `shelf_svc_notify_theme_changed()`.
 
 ---
 
@@ -137,7 +150,7 @@ flowchart TD
     Z1 --> Z2 --> Z3 --> Z4 --> Z5
 ```
 
-> **Rule**: Never place clickable app controls below `y = 754` (`SHELF_HOME_SAFE_Y`). The bottom strip `y = 756..800` belongs to the system Home indicator, and `y > 748` (`EDGE_BOTTOM_MIN_Y`) / `y < 36` (`EDGE_TOP_MAX_Y`) are reserved for system edge gestures.
+> **Rule**: Never place clickable app controls below `y = 754` (`SHELF_HOME_SAFE_Y`). The bottom strip `y = 756..800` belongs to the system Home indicator (`EDGE_BOTTOM_DRAG_Y = 770` with IME-first guard), `y < 36` (`EDGE_TOP_MAX_Y`) triggers the global `indev->read_cb` Control Center pull-down from inside every app, and `y = 52..106` hosts the transient single-instance Global Volume HUD (`312×54`).
 
 ---
 
@@ -207,9 +220,17 @@ All UI modules should build screens from `src/shelf_ui_kit.h` and `g_shelf_style
 - `shelf_ui_confirm_dialog()`: Centered `392×224` Porcelain card over `g_shelf_styles.scrim` (`opa 145`) with a distinct Warm Stone (`SHELF_BTN_SECONDARY`) Cancel button and `FILLED` or `DESTRUCTIVE` Confirm button.
 - `shelf_ui_input_dialog()`: Upper-viewport `408×224` card anchored at `y = 112` so the input box and action buttons remain completely visible above the `438 px` IME keyboard.
 - `shelf_ui_bottom_sheet()`: Full-width rounded sheet (`r = 28`, light or dark) with grab handle, title/subtitle, close button, and smooth `shelf_anim_sheet_enter()` entrance.
-- **Duration Constants**: `SHELF_ANIM_MICRO_MS` (`120 ms` switch thumb), `SHELF_ANIM_TAB_MS` (`160 ms` segmented pill & `shelf_anim_page_fade()`), `SHELF_ANIM_SHEET_MS` (`210 ms` drawers/sheets/IME), `SHELF_ANIM_ZOOM_MS` (`240 ms` app launch/dismiss). Helpers: `shelf_anim_move_x()`, `shelf_anim_move_y()`, `shelf_anim_opa()`.
+- **Duration & Curve Constants**: `SHELF_ANIM_MICRO_MS` (`120 ms` switch thumb / loupe fade), `SHELF_ANIM_TAB_MS` / `SHELF_ANIM_COLLAPSE_MS` (`160 ms`), `SHELF_ANIM_SLIDE_MS` (`180 ms` directional tab slide & Push/Pop), `SHELF_ANIM_SHEET_MS` (`210 ms` drawers/sheets/IME), `SHELF_ANIM_SPRING_MS` / `SHELF_ANIM_ZOOM_MS` (`240 ms` Q-spring settle & app zoom). Curves (`shelf_anim_curve_t`): `SHELF_CURVE_EASE_OUT`, `SHELF_CURVE_EASE_IN_OUT`, `SHELF_CURVE_SPRING` (~8% overshoot), and `SHELF_CURVE_SPRING_SOFT` (~4% bezier3 settle).
 
-### 5.6 Idiomatic C Component Pattern
+### 5.6 v3.0 Motion Physics, Collapsible Chrome, Swipe-Deck & Precision Loupes
+
+- **Directional Tab Slides & Push/Pop**: `shelf_anim_page_slide()`, `shelf_anim_push_in()`, and `shelf_anim_pop_out()` animate incoming views via `translate_x` (default `120 px` crisp travel) with zero full-screen alpha-layer overhead; `shelf_anim_slider_to()` powers motorized EQ reset animations.
+- **Collapsible Floating Headers (`shelf_collapsible_header_t`)**: `shelf_ui_collapsible_init()` links a scrollable viewport with its large header and floating search/breadcrumb bar, tucking the title smoothly, pinning a crisp top apron + hairline, and offering tap-top-to-scroll-to-top with an integer dirty-guard (`last_offset`) that does zero work once pinned.
+- **Interactive Swipe-Deck (`shelf_swipe_deck_t`)**: `shelf_ui_swipe_deck_attach()` adds horizontal drag with integer rubber-banding (`shelf_motion_rubber_band()`) and axis locking (`shelf_motion_lock_axis()`), revealing a behind-card frosted-glass Next/Prev preview (`SHELF_SWIPE_STYLE_GLASS_LIGHT` / `GLASS_DARK` / `DISMISS`) across Music Hero, Mini-Player, WPS, Control Center, and Lockscreen.
+- **Finger-Safe Floating Loupes (`shelf_drag_bubble_t`)**: `shelf_ui_drag_bubble_init()` renders compact readout capsules (`SHELF_BUBBLE_VALUE` for GEQ/PEQ/MSEB dB, WPS seek time, volume/brightness) and `48×56` Porcelain keycap popups (`SHELF_BUBBLE_KEYCAP` for 3-inch IME) anchored safely above the fingertip.
+- **Tactile Micro-Feedback**: `shelf_ui_add_tactile()` applies zero-alloc pressed states (`SHELF_TACTILE_NUDGE`, `SHELF_TACTILE_ICON_RING`, `SHELF_TACTILE_PULSE_LIGHT`, `SHELF_TACTILE_PULSE_DARK`).
+
+### 5.7 Idiomatic C Component Pattern
 
 ```c
 #include "shelf_ui_kit.h"

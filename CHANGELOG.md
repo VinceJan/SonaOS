@@ -5,6 +5,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-24
+
+Major **SonaOS v3.0.0** architecture, multi-theme, tactile motion, and HiBy R1 hardware-hardening release.
+
+### Added
+- **Runtime-Switchable Theme Engine (`src/shelf_theme.*`)**:
+  - 4 curated presets: **Acoustic Daylight** (`daylight`), **Obsidian Night** (`obsidian`), **Deep Studio** (`studio`), and **Warm Paper** (`paper`).
+  - 5 curated accents (*Terracotta*, *Teal*, *Amber*, *Indigo*, *Sage*) with automatic light/dark container and opaque selection tint derivation.
+  - TF-card user override file (`/opt/shelf/theme.cfg`) supporting per-token hex colors, dark-mode flag, and adaptive drawer blur tint/darken settings, with live zero-heap re-theming and Settings **Theme Studio** (`PAGE_THEME`) preview & reset UI.
+- **First-Principles Service Bus (`src/shelf_services.*`)**:
+  - Decouples built-in apps from `shelf_ui.c` via registered shell operations (`toast`, `volume_hud`, `screen_off`, `open_app`, `open_settings`), single-slot back handler, and fixed-size zero-heap static registries for background ticks (`SHELF_SVC_MAX_BG_TICKS = 8`) and theme change listeners (`SHELF_SVC_MAX_THEME_CBS = 16`).
+  - Single-point `stat()`-cached IPC readers (`shelf_svc_music_state()`, `shelf_svc_audio_state()`) avoiding redundant `/tmp/shelfd.state` and `/tmp/shelf-audiod.state` parses.
+- **2-Column Artist Album Grid & Artist Detail Albums Gallery (`src/music/`)**:
+  - Virtualized 2-column Artist Album Grid (`MUSIC_ARTIST_POOL_SIZE = 10` slots) backed by a bounded 12-slot `128×128` RGB565 LRU cover cache (`384 KB` max).
+  - Artist Detail view featuring a horizontal Albums Gallery (up to 24 albums) with tap-to-filter and long-press play.
+- **Tactile Motion Physics & Precision Loupes (`src/shelf_ui_kit.*`)**:
+  - Interactive **Swipe-Deck (`shelf_swipe_deck_t`)** with Q-spring rubber-banding and frosted-glass Next/Prev track previews across Music Hero card, Mini-Player, Now Playing (WPS), Control Center media card, and Lockscreen.
+  - **Collapsible Floating Headers (`shelf_collapsible_header_t`)** for search bars and breadcrumb trails with pinned top apron, hairline cue, and tap-to-scroll-top.
+  - Directional sibling tab slides (`shelf_anim_page_slide()`) and Push/Pop transitions (`shelf_anim_push_in()` / `shelf_anim_pop_out()`) using `translate_x` with zero full-screen alpha layers.
+  - Finger-safe **Floating Value & Keycap Loupes (`shelf_drag_bubble_t`)** for GEQ/PEQ/MSEB dB readouts, WPS seek time, volume/brightness sliders, and 3-inch IME keycap popups, plus motorized EQ reset animation.
+- **Global Edge Gestures & Unified Volume HUD (`src/shelf_ui.c`)**:
+  - Global `indev->read_cb` pointer hook enabling top-edge Control Center pull-down from inside **every app**.
+  - Zero-misoperation bottom-edge drag home bar (`EDGE_BOTTOM_DRAG_Y = 770`) with distance/velocity commit thresholds and an IME-first guard.
+  - Single-instance persistent top **Global Volume HUD** pill (`312×54`) with mute indicator and ear-protection max-volume cap marker (0 runtime allocs, 0 timers).
+
+### Changed
+- **Modular Source Architecture**:
+  - Split monolithic Music UI into 6 focused modules under `src/music/` (`music_internal.h`, `music_cover.c`, `music_home.c`, `music_browse.c`, `music_wps.c`, `music_queue.c`) coordinated by `src/shelf_music_ui.c`.
+  - Split monolithic Settings app into 5 focused modules (`src/app_settings.c` + `src/settings/{settings_internal.h,settings_audio.c,settings_connect.c,settings_system.c}`).
+- **Adaptive Frosted Control Center**:
+  - Drawer blur tint and darkening now follow active theme palette parameters (`blur_tint_rgb`, `blur_tint_pct`, `blur_darken_pct`) for seamless Daylight and Obsidian/Studio rendering.
+- **64 MB RAM Benchmark (v3.0.0 `bench 5`)**:
+  - Verified `2.70 MB` `RssAnon`, `7.52 MB` `VmRSS`, `0 / 0 / 0` memory/object/timer leaks (`0` active anim leaks), `0 / 0 / 0 / 0` idle flushes, and `1.59 ms` avg / `2 µs` p50 frame latency across 5 full multi-app cycles.
+
+### Fixed
+- **HiBy R1 Target Framebuffer & Wake Hardening (`src/main_target.c`, `src/shelf_power.c`)**:
+  - Added cold-boot `/dev/fb0` pan-offset reset (`FBIOPAN_DISPLAY`) and synchronous double-buffer front/back flush before entering the event loop to eliminate cold-boot half-black or residual splash frames.
+  - Added post-`FB_BLANK_UNBLANK` synchronous double-buffer flush while backlight is still `0` in `shelf_power.c` so waking from sleep never flashes stale or half-black panels.
+  - Added evdev input draining on boot and wake transitions plus press carryover suppression (`lv_indev_wait_release()`), paired with adaptive main-loop pacing (`8 ms` active drag/anim, `16 ms` idle, `30 ms` sleep, `1.5 s` post-wake boost).
+
 ## [2.0.0] - 2026-12-24
 
 Initial **SonaOS** flagship release — a major visual, architectural, and Hi-Fi ergonomics overhaul built atop upstream [`VangerXiao/shelf`](https://github.com/VangerXiao/shelf), while preserving 100% drop-in compatibility with `.Firmware/shelf/` and the `shelf` / `shelf-audiod` / `shelf-musicd` / `shelf-video` binaries.
