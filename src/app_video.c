@@ -20,7 +20,6 @@
 #define VIDEO_CARD_H    88
 #define VIDEO_CARD_GAP  12
 #define VIDEO_LIST_Y    140
-#define VIDEO_LIST_H    (SHELF_HOME_SAFE_Y - VIDEO_LIST_Y) /* 614 px */
 
 typedef struct {
     char     name[VIDEO_NAME_MAX];
@@ -31,18 +30,28 @@ typedef struct {
 static lv_obj_t *   g_parent;
 static lv_obj_t *   g_subtitle;
 static lv_obj_t *   g_list;
-static lv_obj_t *     g_empty;
+static lv_obj_t *   g_empty;
+static shelf_collapsible_header_t g_collapsible;
 static video_item_t * g_items;
 static int            g_count;
 
 static lv_style_t   g_thumb_style;
 static lv_style_t   g_play_badge_style;
 static bool         g_video_styles_init;
+static uint32_t     s_theme_gen;
 
 static void init_video_styles(void)
 {
-    if (g_video_styles_init) return;
-    lv_style_init(&g_thumb_style);
+    if (!g_shelf_styles.initialized) shelf_theme_init();
+    uint32_t gen = shelf_theme_generation();
+    if (g_video_styles_init && s_theme_gen == gen) return;
+
+    if (!g_video_styles_init) {
+        lv_style_init(&g_thumb_style);
+        lv_style_init(&g_play_badge_style);
+        g_video_styles_init = true;
+    }
+
     lv_style_set_bg_color(&g_thumb_style, lv_color_hex(SHELF_DARK_CANVAS));
     lv_style_set_bg_opa(&g_thumb_style, LV_OPA_COVER);
     lv_style_set_radius(&g_thumb_style, 10);
@@ -51,7 +60,6 @@ static void init_video_styles(void)
     lv_style_set_shadow_width(&g_thumb_style, 0);
     lv_style_set_pad_all(&g_thumb_style, 0);
 
-    lv_style_init(&g_play_badge_style);
     lv_style_set_bg_color(&g_play_badge_style, lv_color_hex(SHELF_COL_PRIMARY));
     lv_style_set_bg_opa(&g_play_badge_style, LV_OPA_COVER);
     lv_style_set_radius(&g_play_badge_style, SHELF_RAD_PILL);
@@ -59,7 +67,7 @@ static void init_video_styles(void)
     lv_style_set_shadow_width(&g_play_badge_style, 0);
     lv_style_set_pad_all(&g_play_badge_style, 0);
 
-    g_video_styles_init = true;
+    s_theme_gen = gen;
 }
 
 static void format_size(uint64_t size, char * out, size_t cap)
@@ -147,13 +155,14 @@ static void rebuild_list(void)
         qsort(g_items, (size_t) g_count, sizeof(g_items[0]), item_cmp);
 
     lv_obj_clean(g_list);
+    shelf_ui_collapsible_reset(&g_collapsible, false);
     for (int i = 0; i < g_count; i++) {
         const video_item_t * it = &g_items[i];
-        int y = i * (VIDEO_CARD_H + VIDEO_CARD_GAP);
+        int y = VIDEO_LIST_Y + i * (VIDEO_CARD_H + VIDEO_CARD_GAP);
 
         lv_obj_t * card = shelf_ui_box(g_list, SHELF_MARGIN_X, y, SHELF_CONTENT_W, VIDEO_CARD_H);
         lv_obj_add_style(card, &g_shelf_styles.card_sm, 0);
-        lv_obj_add_style(card, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        shelf_ui_add_tactile(card, SHELF_TACTILE_PULSE_LIGHT);
         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
         lv_obj_add_event_cb(card, row_clicked_cb, LV_EVENT_SHORT_CLICKED,
@@ -168,7 +177,7 @@ static void rebuild_list(void)
         lv_obj_add_style(play_badge, &g_play_badge_style, 0);
         lv_obj_clear_flag(play_badge, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_t * play_ic = shelf_ui_icon(play_badge, "play_arrow_fill", 0, 0, 18,
-                                           SHELF_COL_CANVAS);
+                                           SHELF_COL_ON_PRIMARY);
         lv_obj_center(play_ic);
 
         /* Right-side title & format/size metadata */
@@ -181,7 +190,8 @@ static void rebuild_list(void)
         char sz[32], meta[72];
         format_size(it->size, sz, sizeof(sz));
         snprintf(meta, sizeof(meta), "%s · %s", format_label_for(it->name), sz);
-        lv_obj_t * sub = shelf_ui_label(card, meta, SHELF_FONT_BODY, 0x5C5852);
+        lv_obj_t * sub = shelf_ui_label(card, meta, SHELF_FONT_BODY,
+                                        SHELF_COL_ON_SURFACE_VARIANT);
         lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_pos(sub, 138, 48);
         lv_obj_set_width(sub, SHELF_CONTENT_W - 154);
@@ -189,7 +199,7 @@ static void rebuild_list(void)
 
     if (g_count > 0) {
         lv_obj_t * spacer = shelf_ui_box(g_list, 0,
-                                         g_count * (VIDEO_CARD_H + VIDEO_CARD_GAP) + 8,
+                                         VIDEO_LIST_Y + g_count * (VIDEO_CARD_H + VIDEO_CARD_GAP) + 8,
                                          1, 16);
         lv_obj_clear_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
         if (g_empty) lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
@@ -224,11 +234,24 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     free(g_items);
     g_items = (video_item_t *) calloc(VIDEO_MAX_ITEMS, sizeof(video_item_t));
 
+    g_list = shelf_ui_scroll_col(parent, 0, 0, SHELF_W, SHELF_HOME_SAFE_Y);
+
     shelf_header_t hdr = shelf_ui_header_large(parent, "视频", "本地 MPEG-1 视频",
                                                "refresh", NULL, refresh_cb, NULL);
     g_subtitle = hdr.subtitle;
 
-    g_list = shelf_ui_scroll_col(parent, 0, VIDEO_LIST_Y, SHELF_W, VIDEO_LIST_H);
+    shelf_collapsible_cfg_t ccfg = {
+        .parent = parent,
+        .scroll = g_list,
+        .header = hdr.box,
+        .floating_bar = NULL,
+        .collapse_px = 104,
+        .pinned_apron_h = 44,
+        .dark = false,
+        .use_pinned_rim = false,
+        .tap_top_to_scroll = true,
+    };
+    shelf_ui_collapsible_init(&g_collapsible, &ccfg);
 
     g_empty = shelf_ui_empty_state(parent, 250, "video_library", "暂无视频",
                                    "将 MPEG-1 (.mpg / .mpeg) 视频放到\n存储卡 Videos 文件夹");
@@ -244,6 +267,7 @@ static void app_tick(void)
 static void app_destroy(void)
 {
     shelf_ime_hide();
+    memset(&g_collapsible, 0, sizeof(g_collapsible));
     g_parent = NULL;
     g_subtitle = NULL;
     g_list = NULL;

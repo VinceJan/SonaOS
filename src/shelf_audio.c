@@ -48,6 +48,8 @@ bool shelf_audio_read_state(shelf_audio_state_t * out)
 {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
+    out->prev_track = -1;
+    out->next_track = -1;
     FILE * f = fopen(SHELFD_STATE, "r");
     if (!f) return false;
 
@@ -87,6 +89,12 @@ bool shelf_audio_read_state(shelf_audio_state_t * out)
         else if (strcmp(key, "sleep_shutdown") == 0) out->sleep_shutdown = atoi(val) != 0;
         else if (strcmp(key, "sleep_fired") == 0)
             out->sleep_fired = (uint32_t) strtoul(val, NULL, 10);
+        else if (strcmp(key, "prev_track") == 0) out->prev_track = atoi(val);
+        else if (strcmp(key, "prev_title") == 0) copy_line(out->prev_title, sizeof(out->prev_title), val);
+        else if (strcmp(key, "prev_artist") == 0) copy_line(out->prev_artist, sizeof(out->prev_artist), val);
+        else if (strcmp(key, "next_track") == 0) out->next_track = atoi(val);
+        else if (strcmp(key, "next_title") == 0) copy_line(out->next_title, sizeof(out->next_title), val);
+        else if (strcmp(key, "next_artist") == 0) copy_line(out->next_artist, sizeof(out->next_artist), val);
     }
     fclose(f);
     if (!out->mode[0]) snprintf(out->mode, sizeof(out->mode), "repeat_all");
@@ -112,10 +120,10 @@ int shelf_audio_read_list(shelf_audio_track_t ** tracks, int * count)
         if (nl) *nl = '\0';
         if (line[0] == '\0') continue;
 
-        char * field[9];
+        char * field[10];
         int nf = 0;
         char * p = line;
-        while (nf < 9) {
+        while (nf < 10) {
             field[nf++] = p;
             char * tab = strchr(p, '\t');
             if (!tab) break;
@@ -144,6 +152,10 @@ int shelf_audio_read_list(shelf_audio_track_t ** tracks, int * count)
         t->track = atoi(field[6]);
         if (nf > 7) snprintf(t->album_artist, sizeof(t->album_artist), "%s", field[7]);
         if (nf > 8) t->disc = atoi(field[8]);
+        if (nf > 9) {
+            int y = atoi(field[9]);
+            t->year = (y > 0) ? y : 0;
+        }
         n++;
     }
     fclose(f);

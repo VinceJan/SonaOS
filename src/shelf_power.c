@@ -3,6 +3,11 @@
 
 #include <dirent.h>
 #include <errno.h>
+#ifndef HOST_PREVIEW
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,9 +54,19 @@ static int read_int_path(const char * path)
 static void write_fb_blank(bool blank)
 {
     FILE * f = fopen(FB_BLANK_PATH, "w");
-    if (!f) return;
-    fprintf(f, "%d\n", blank ? 4 : 0);
-    fclose(f);
+    if (f) {
+        fprintf(f, "%d\n", blank ? 4 : 0);
+        fflush(f);
+        fclose(f);
+        return;
+    }
+#ifndef HOST_PREVIEW
+    int fd = open("/dev/fb0", O_RDWR);
+    if (fd >= 0) {
+        (void) ioctl(fd, FBIOBLANK, blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK);
+        close(fd);
+    }
+#endif
 }
 
 static void write_backlight_raw(int raw)
@@ -60,8 +75,33 @@ static void write_backlight_raw(int raw)
     FILE * f = fopen(g_bl_path, "w");
     if (!f) return;
     fprintf(f, "%d\n", raw < 0 ? 0 : raw);
+    fflush(f);
     fclose(f);
 }
+
+#ifndef HOST_PREVIEW
+static void wake_flush_fb_buffers(void)
+{
+    static bool s_in_wake_flush;
+    if (s_in_wake_flush) return;
+
+    lv_display_t * disp = lv_display_get_default();
+    if (!disp || !lv_display_is_invalidation_enabled(disp)) return;
+
+    s_in_wake_flush = true;
+    lv_obj_t * scr = lv_screen_active();
+    lv_obj_t * top = lv_layer_top();
+    /* Paint both front and back /dev/fb0 buffers AFTER FB_BLANK_UNBLANK while
+     * backlight is still 0, so panel power-on/DMA reset never exposes a
+     * half-black or stale frame. */
+    for (int pass = 0; pass < 2; pass++) {
+        if (scr) lv_obj_invalidate(scr);
+        if (top) lv_obj_invalidate(top);
+        lv_refr_now(disp);
+    }
+    s_in_wake_flush = false;
+}
+#endif
 
 static int percent_to_raw(int pct)
 {
@@ -245,9 +285,11 @@ void shelf_power_init(void)
     g_screen_on = true;
     g_brightness_dirty = false;
     g_last_activity_ms = now_ms();
+    /* Always unblank fb0 before setting backlight brightness so cold boot
+     * never illuminates a blanked or mid-reset panel. */
+    write_fb_blank(false);
     if (g_have_backlight && g_screen_on)
         write_backlight_raw(percent_to_raw(g_brightness));
-    write_fb_blank(false);
 }
 
 void shelf_power_poll(void)
@@ -287,10 +329,23 @@ void shelf_power_screen_set(bool on)
     g_screen_on = on;
     if (on) {
         g_last_activity_ms = now_ms();
+        /* Unblank fb0 first while backlight is still 0, repaint both fb0
+         * double buffers on the live LCD controller, wait ~1 VSYNC for DMA
+         * scanout, then illuminate the backlight cleanly. */
         write_fb_blank(false);
+#ifndef HOST_PREVIEW
+        usleep(15000);
+        wake_flush_fb_buffers();
+        usleep(20000);
+#endif
         write_backlight_raw(percent_to_raw(g_brightness));
     } else {
+        /* Turn backlight completely dark before powering down the LCD
+         * controller so the panel never flashes garbage on sleep. */
         write_backlight_raw(0);
+#ifndef HOST_PREVIEW
+        usleep(10000);
+#endif
         write_fb_blank(true);
         if (g_have_backlight) {
             g_brightness_dirty = true;
@@ -308,6 +363,7 @@ void shelf_power_shutdown(void)
 {
     shelf_log("power: shutdown requested");
     if (g_have_backlight) write_backlight_raw(0);
+    write_fb_blank(true);
     save_brightness_cfg();
     sync();
 #ifndef HOST_PREVIEW

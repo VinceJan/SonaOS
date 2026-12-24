@@ -40,11 +40,11 @@ include $(OPUS_DIR)/celt_sources.mk
 include $(OPUS_DIR)/silk_sources.mk
 
 HOST_CFLAGS := -O2 -g -Wall -DLV_CONF_INCLUDE_SIMPLE -DHOST_PREVIEW \
-	-I. -I$(LVGL_DIR) -I$(LVGL_DIR)/src -Ithird_party/dr_libs -Ithird_party/stb_vorbis \
+	-I. -Isrc -I$(LVGL_DIR) -I$(LVGL_DIR)/src -Ithird_party/dr_libs -Ithird_party/stb_vorbis \
 	-Ithird_party/alac
 TARGET_ARCH_CFLAGS := -O2 -g -Wall -march=mips32r2 -mabi=32 -mfp32 -mno-odd-spreg -ffp-contract=off
 TARGET_CFLAGS := $(TARGET_ARCH_CFLAGS) -DLV_CONF_INCLUDE_SIMPLE -DSHELF_TARGET_AUDIO_DECODERS \
-	-I. -I$(LVGL_DIR) -I$(LVGL_DIR)/src -Ithird_party/dr_libs -Ithird_party/stb_vorbis \
+	-I. -Isrc -I$(LVGL_DIR) -I$(LVGL_DIR)/src -Ithird_party/dr_libs -Ithird_party/stb_vorbis \
 	-Ithird_party/alac -Ithird_party/tinyalsa/include -Ithird_party/tinyalsa/src \
 	-I$(DBUS_CONFIG_DIR) -I$(DBUS_DIR) -I$(JPEG_CONFIG_DIR) -I$(JPEG_DIR) \
 	$(FAAD2_INC) $(OPUS_INC) $(OPUSFILE_INC)
@@ -93,7 +93,7 @@ HOST_CJSON := $(BUILD_HOST)/cjson/cJSON.o
 TARGET_CJSON := $(BUILD_TARGET)/cjson/cJSON.o
 
 UI_COMMON_SRCS := src/shelf_log.c src/shelf_apps.c src/shelf_app_registry.c \
-	src/shelf_theme.c src/shelf_ui_kit.c \
+	src/shelf_services.c src/shelf_theme.c src/shelf_ui_kit.c \
 	src/shelf_storage.c src/shelf_audio.c src/shelf_audioc.c src/shelf_eq.c \
 	src/shelf_artist.c src/shelf_embedded.c src/shelf_lyrics.c \
 	src/shelf_music_style.c src/shelf_blur.c src/shelf_drawer.c src/shelf_fx_ui.c \
@@ -102,9 +102,14 @@ UI_COMMON_SRCS := src/shelf_log.c src/shelf_apps.c src/shelf_app_registry.c \
 	src/shelf_cover.c src/shelf_bt_avrcp.c src/shelf_image.c src/shelf_gallery.c \
 	src/shelf_lockscreen.c \
 	src/shelf_net.c src/shelf_wifi.c src/shelf_bt.c src/shelf_otg.c \
-	src/shelf_ui.c src/shelf_music_ui.c src/shelf_eq_ui.c src/shelf_icon.c \
+	src/shelf_ui.c src/shelf_music_ui.c \
+	src/music/music_cover.c src/music/music_home.c src/music/music_browse.c \
+	src/music/music_wps.c src/music/music_queue.c \
+	src/shelf_eq_ui.c src/shelf_icon.c \
 	src/calculator_engine.c src/shelf_notify.c src/shelf_notify_ui.c \
 	src/app_calculator.c src/app_notes.c src/app_settings.c \
+	src/settings/settings_audio.c src/settings/settings_connect.c \
+	src/settings/settings_system.c \
 	src/app_files.c src/app_clock.c src/app_video.c src/app_gallery.c
 HOST_UI_SRCS := $(UI_COMMON_SRCS) src/main_preview.c
 TARGET_UI_SRCS := $(UI_COMMON_SRCS) src/main_target.c

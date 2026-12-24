@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "shelf_gallery.h"
 #include "shelf_image.h"
+#include "shelf_services.h"
 #include "shelf_ui_kit.h"
 #include "shelf_icon.h"
 
@@ -17,7 +18,24 @@
 #define VIEW_MAX_IMAGES 240
 #define VIEW_PATH_MAX   768
 
-extern void shelf_ui_show_toast(const char * msg);
+enum {
+    VIEW_DRAG_IDLE = 0,
+    VIEW_DRAG_PENDING,
+    VIEW_DRAG_HORIZ,
+    VIEW_DRAG_DOWN,
+    VIEW_DRAG_ANIM,
+};
+
+typedef struct {
+    int      mode;
+    int32_t  start_x;
+    int32_t  start_y;
+    int32_t  last_dx;
+    int32_t  last_dy;
+    uint32_t start_tick;
+    bool     dragged;
+    int      pending_dir; /* +1 next, -1 prev */
+} view_drag_t;
 
 static lv_obj_t * g_view_root;
 static lv_obj_t * g_view_top;
@@ -30,6 +48,8 @@ static lv_obj_t * g_view_counter;
 static lv_obj_t * g_view_meta;
 static lv_obj_t * g_view_prev_btn;
 static lv_obj_t * g_view_next_btn;
+static lv_obj_t * g_view_peek_pill;
+static lv_obj_t * g_view_peek_lbl;
 static lv_obj_t * g_view_info;
 static lv_obj_t * g_view_confirm;
 
@@ -37,6 +57,9 @@ static uint16_t * g_view_pixels;
 static lv_image_dsc_t g_view_dsc;
 static int g_view_w;
 static int g_view_h;
+static int32_t g_view_base_x;
+static int32_t g_view_base_y;
+static view_drag_t g_view_drag;
 
 static char (*g_view_paths)[VIEW_PATH_MAX];
 static int g_view_count;
@@ -264,7 +287,9 @@ static void show_info_sheet(const char * path, const shelf_image_info_t * info, 
     if (show_warn) {
         int chip_y = base_y + 6 * row_h + 14;
         const char * status_txt = note_str[0] ? note_str : "此图片无法解码";
-        lv_obj_t * badge = shelf_ui_badge(card, status_txt, 0x3D2020, 0xF5A4A4);
+        uint32_t warn_bg = shelf_color_mix_hex(SHELF_COL_ERROR, SHELF_DARK_CANVAS, 28);
+        uint32_t warn_fg = shelf_color_mix_hex(SHELF_COL_ERROR, SHELF_DARK_ON_SURFACE, 38);
+        lv_obj_t * badge = shelf_ui_badge(card, status_txt, warn_bg, warn_fg);
         lv_obj_set_pos(badge, SHELF_MARGIN_X, chip_y);
     }
 }
@@ -283,6 +308,11 @@ static void view_load_index(int index);
 
 static void view_close_internal(void)
 {
+    if (g_view_img) shelf_anim_cancel(g_view_img);
+    if (g_view_err_box) shelf_anim_cancel(g_view_err_box);
+    if (g_view_root) shelf_anim_cancel(g_view_root);
+    if (g_view_peek_pill) shelf_anim_cancel(g_view_peek_pill);
+    memset(&g_view_drag, 0, sizeof(g_view_drag));
     close_info_sheet();
     close_delete_confirm();
     view_free_image();
@@ -300,6 +330,10 @@ static void view_close_internal(void)
     g_view_meta = NULL;
     g_view_prev_btn = NULL;
     g_view_next_btn = NULL;
+    g_view_peek_pill = NULL;
+    g_view_peek_lbl = NULL;
+    g_view_base_x = 0;
+    g_view_base_y = 0;
     free(g_view_paths);
     g_view_paths = NULL;
     g_view_count = 0;
@@ -323,11 +357,11 @@ static void delete_confirm_cb(lv_event_t * e)
     snprintf(target, sizeof(target), "%s", g_view_paths[g_view_index]);
     if (unlink(target) != 0) {
         shelf_log("gallery: failed to delete %s", target);
-        shelf_ui_show_toast("删除照片失败");
+        shelf_svc_toast("删除照片失败");
         return;
     }
     shelf_log("gallery: deleted %s", target);
-    shelf_ui_show_toast("已删除照片");
+    shelf_svc_toast("已删除照片");
 
     for (int i = g_view_index; i + 1 < g_view_count; i++) {
         memcpy(g_view_paths[i], g_view_paths[i + 1], VIEW_PATH_MAX);
@@ -416,6 +450,8 @@ static void view_load_index(int index)
         int y = (SHELF_H - h) / 2;
         if (x < 0) x = 0;
         if (y < 0) y = 0;
+        g_view_base_x = x;
+        g_view_base_y = y;
         memset(&g_view_dsc, 0, sizeof(g_view_dsc));
         g_view_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
         g_view_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -430,6 +466,8 @@ static void view_load_index(int index)
         lv_obj_remove_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
         if (g_view_err_box) lv_obj_add_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
     } else {
+        g_view_base_x = 40;
+        g_view_base_y = 300;
         lv_obj_add_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
         if (g_view_msg) {
             char msg[192];
@@ -438,7 +476,10 @@ static void view_load_index(int index)
                      (probed && info.note[0]) ? info.note : "");
             lv_label_set_text(g_view_msg, msg);
         }
-        if (g_view_err_box) lv_obj_remove_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
+        if (g_view_err_box) {
+            lv_obj_set_pos(g_view_err_box, g_view_base_x, g_view_base_y);
+            lv_obj_remove_flag(g_view_err_box, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     char counter[32], meta[112];
@@ -465,20 +506,215 @@ static void view_back_cb(lv_event_t * e)
     view_close_internal();
 }
 
-static void view_gesture_cb(lv_event_t * e)
+static lv_obj_t * view_active_target(void)
 {
-    if (g_view_info || g_view_confirm) return;
-    lv_indev_t * indev = lv_event_get_indev(e);
-    if (!indev || g_view_count <= 1) return;
-    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
-    if (dir == LV_DIR_LEFT) view_load_index(g_view_index + 1);
-    else if (dir == LV_DIR_RIGHT) view_load_index(g_view_index - 1);
+    return g_view_ok ? g_view_img : g_view_err_box;
+}
+
+static void view_bg_opa_exec_cb(void * var, int32_t v)
+{
+    lv_obj_t * obj = (lv_obj_t *) var;
+    if (!obj || !lv_obj_is_valid(obj)) return;
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    lv_obj_set_style_bg_opa(obj, (lv_opa_t) v, 0);
+}
+
+static void view_animate_backdrop_opa(lv_opa_t to_opa, uint32_t ms)
+{
+    if (!g_view_root || !lv_obj_is_valid(g_view_root)) return;
+    lv_opa_t cur = lv_obj_get_style_bg_opa(g_view_root, 0);
+    lv_anim_delete(g_view_root, view_bg_opa_exec_cb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, g_view_root);
+    lv_anim_set_values(&a, (int32_t) cur, (int32_t) to_opa);
+    lv_anim_set_duration(&a, ms);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, view_bg_opa_exec_cb);
+    lv_anim_start(&a);
+}
+
+static void view_drag_settle_done(lv_anim_t * a)
+{
+    (void) a;
+    if (g_view_drag.mode == VIEW_DRAG_ANIM) {
+        g_view_drag.mode = VIEW_DRAG_IDLE;
+    }
+}
+
+static void view_dismiss_done(lv_anim_t * a)
+{
+    (void) a;
+    view_close_internal();
+}
+
+static void view_swipe_out_done(lv_anim_t * a)
+{
+    (void) a;
+    int dir = g_view_drag.pending_dir;
+    g_view_drag.pending_dir = 0;
+    if (!g_view_root || dir == 0) {
+        g_view_drag.mode = VIEW_DRAG_IDLE;
+        return;
+    }
+    view_load_index(g_view_index + dir);
+    lv_obj_t * tgt = view_active_target();
+    if (tgt && lv_obj_is_valid(tgt)) {
+        lv_obj_set_pos(tgt, g_view_base_x + dir * 120, g_view_base_y);
+        shelf_anim_move_x_ex(tgt, g_view_base_x, SHELF_ANIM_SLIDE_MS,
+                             SHELF_CURVE_EASE_OUT, view_drag_settle_done);
+    } else {
+        g_view_drag.mode = VIEW_DRAG_IDLE;
+    }
+}
+
+static void view_update_peek_pill(int32_t dx)
+{
+    if (!g_view_peek_pill || !g_view_peek_lbl) return;
+    int32_t adx = dx < 0 ? -dx : dx;
+    if (adx <= 36 || g_view_count <= 1) {
+        lv_obj_add_flag(g_view_peek_pill, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    int32_t opa = ((adx - 36) * 235) / (144 - 36);
+    if (opa > 235) opa = 235;
+    if (opa < 0) opa = 0;
+    if (dx < 0) {
+        lv_label_set_text(g_view_peek_lbl, "下一张 →");
+        lv_obj_set_pos(g_view_peek_pill, SHELF_W - 156 - 16, (SHELF_H - 44) / 2);
+    } else {
+        lv_label_set_text(g_view_peek_lbl, "← 上一张");
+        lv_obj_set_pos(g_view_peek_pill, 16, (SHELF_H - 44) / 2);
+    }
+    lv_obj_set_style_opa(g_view_peek_pill, (lv_opa_t) opa, 0);
+    lv_obj_remove_flag(g_view_peek_pill, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(g_view_peek_pill);
+}
+
+static void view_drag_cb(lv_event_t * e)
+{
+    if (g_view_info || g_view_confirm || g_view_drag.mode == VIEW_DRAG_ANIM) return;
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if (code == LV_EVENT_PRESSED) {
+        lv_indev_t * indev = lv_indev_active();
+        if (!indev) return;
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        /* Respect top Control Center edge (y < 36) and bottom Home/Back strip (y > 748) */
+        if (pt.y < 36 || pt.y > 748) {
+            g_view_drag.mode = VIEW_DRAG_IDLE;
+            return;
+        }
+        g_view_drag.mode = VIEW_DRAG_PENDING;
+        g_view_drag.start_x = pt.x;
+        g_view_drag.start_y = pt.y;
+        g_view_drag.last_dx = 0;
+        g_view_drag.last_dy = 0;
+        g_view_drag.start_tick = lv_tick_get();
+        g_view_drag.dragged = false;
+        g_view_drag.pending_dir = 0;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (g_view_drag.mode == VIEW_DRAG_IDLE) return;
+        lv_indev_t * indev = lv_indev_active();
+        if (!indev) return;
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        int32_t dx = pt.x - g_view_drag.start_x;
+        int32_t dy = pt.y - g_view_drag.start_y;
+        int32_t adx = dx < 0 ? -dx : dx;
+        int32_t ady = dy < 0 ? -dy : dy;
+        g_view_drag.last_dx = dx;
+        g_view_drag.last_dy = dy;
+
+        if (g_view_drag.mode == VIEW_DRAG_PENDING) {
+            if (g_view_count > 1 && adx > 12 && adx * 10 >= ady * 13) {
+                g_view_drag.mode = VIEW_DRAG_HORIZ;
+                g_view_drag.dragged = true;
+            } else if (dy > 12 && dy * 10 >= adx * 13) {
+                g_view_drag.mode = VIEW_DRAG_DOWN;
+                g_view_drag.dragged = true;
+                if (g_view_top) lv_obj_add_flag(g_view_top, LV_OBJ_FLAG_HIDDEN);
+                if (g_view_bottom) lv_obj_add_flag(g_view_bottom, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                return;
+            }
+        }
+
+        lv_obj_t * tgt = view_active_target();
+        if (g_view_drag.mode == VIEW_DRAG_HORIZ) {
+            if (tgt) lv_obj_set_pos(tgt, g_view_base_x + dx, g_view_base_y);
+            view_update_peek_pill(dx);
+        } else if (g_view_drag.mode == VIEW_DRAG_DOWN) {
+            int32_t eff_dy = dy > 0 ? dy : 0;
+            if (tgt) lv_obj_set_pos(tgt, g_view_base_x + dx / 4, g_view_base_y + eff_dy);
+            int32_t bg_opa = 255 - (eff_dy * 160) / 260;
+            if (bg_opa < 80) bg_opa = 80;
+            if (bg_opa > 255) bg_opa = 255;
+            if (g_view_root) lv_obj_set_style_bg_opa(g_view_root, (lv_opa_t) bg_opa, 0);
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        int mode = g_view_drag.mode;
+        int32_t dx = g_view_drag.last_dx;
+        int32_t dy = g_view_drag.last_dy;
+        uint32_t dt = lv_tick_elaps(g_view_drag.start_tick);
+        if (g_view_peek_pill) lv_obj_add_flag(g_view_peek_pill, LV_OBJ_FLAG_HIDDEN);
+
+        if (mode == VIEW_DRAG_PENDING || mode == VIEW_DRAG_IDLE) {
+            g_view_drag.mode = VIEW_DRAG_IDLE;
+            return;
+        }
+
+        lv_obj_t * tgt = view_active_target();
+        if (mode == VIEW_DRAG_HORIZ) {
+            int32_t adx = dx < 0 ? -dx : dx;
+            bool commit = (code == LV_EVENT_RELEASED) &&
+                          (adx >= 144 || (adx >= 56 && dt <= 160));
+            if (commit && tgt && g_view_count > 1) {
+                int dir = (dx < 0) ? +1 : -1;
+                g_view_drag.mode = VIEW_DRAG_ANIM;
+                g_view_drag.pending_dir = dir;
+                shelf_anim_move_x_ex(tgt, dir > 0 ? -SHELF_W : SHELF_W, 140,
+                                     SHELF_CURVE_EASE_OUT, view_swipe_out_done);
+            } else if (tgt) {
+                g_view_drag.mode = VIEW_DRAG_ANIM;
+                shelf_anim_spring_x(tgt, g_view_base_x, view_drag_settle_done);
+            } else {
+                g_view_drag.mode = VIEW_DRAG_IDLE;
+            }
+        } else if (mode == VIEW_DRAG_DOWN) {
+            bool dismiss = (code == LV_EVENT_RELEASED) && (dy >= 100);
+            if (dismiss && tgt) {
+                g_view_drag.mode = VIEW_DRAG_ANIM;
+                view_animate_backdrop_opa(LV_OPA_TRANSP, 160);
+                shelf_anim_move_y_ex(tgt, SHELF_H, 160, SHELF_CURVE_EASE_OUT, view_dismiss_done);
+            } else {
+                g_view_drag.mode = VIEW_DRAG_ANIM;
+                view_animate_backdrop_opa(LV_OPA_COVER, 160);
+                if (g_view_chrome) {
+                    if (g_view_top) lv_obj_remove_flag(g_view_top, LV_OBJ_FLAG_HIDDEN);
+                    if (g_view_bottom) lv_obj_remove_flag(g_view_bottom, LV_OBJ_FLAG_HIDDEN);
+                }
+                if (tgt) {
+                    shelf_anim_spring_x(tgt, g_view_base_x, NULL);
+                    shelf_anim_spring_y(tgt, g_view_base_y, view_drag_settle_done);
+                } else {
+                    g_view_drag.mode = VIEW_DRAG_IDLE;
+                }
+            }
+        }
+    }
 }
 
 static void view_tap_cb(lv_event_t * e)
 {
     if (lv_event_get_code(e) != LV_EVENT_SHORT_CLICKED) return;
     if (g_view_info || g_view_confirm) return;
+    if (g_view_drag.dragged) {
+        g_view_drag.dragged = false;
+        return;
+    }
     g_view_chrome = !g_view_chrome;
     if (g_view_chrome) {
         if (g_view_top) lv_obj_remove_flag(g_view_top, LV_OBJ_FLAG_HIDDEN);
@@ -535,12 +771,27 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
     lv_obj_add_style(g_view_root, &g_shelf_styles.page_dark, 0);
     lv_obj_add_flag(g_view_root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_view_root, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_event_cb(g_view_root, view_gesture_cb, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(g_view_root, view_drag_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_view_root, view_drag_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_view_root, view_drag_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_view_root, view_drag_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(g_view_root, view_tap_cb, LV_EVENT_SHORT_CLICKED, NULL);
 
     g_view_img = lv_image_create(g_view_root);
     lv_obj_clear_flag(g_view_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_view_img, LV_OBJ_FLAG_HIDDEN);
+
+    /* Lightweight edge peek capsule during horizontal swipe (0 extra bitmap RAM) */
+    g_view_peek_pill = shelf_ui_box(g_view_root, 16, (SHELF_H - 44) / 2, 156, 44);
+    lv_obj_set_style_bg_color(g_view_peek_pill, lv_color_hex(SHELF_DARK_SURFACE), 0);
+    lv_obj_set_style_bg_opa(g_view_peek_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_view_peek_pill, 22, 0);
+    lv_obj_set_style_border_width(g_view_peek_pill, 1, 0);
+    lv_obj_set_style_border_color(g_view_peek_pill, lv_color_hex(SHELF_DARK_OUTLINE), 0);
+    lv_obj_clear_flag(g_view_peek_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(g_view_peek_pill, LV_OBJ_FLAG_HIDDEN);
+    g_view_peek_lbl = shelf_ui_label(g_view_peek_pill, "", SHELF_FONT_BODY, SHELF_DARK_ON_SURFACE);
+    lv_obj_center(g_view_peek_lbl);
 
     /* Centered error state */
     g_view_err_box = shelf_ui_box(g_view_root, 40, 300, 400, 180);
@@ -615,8 +866,8 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
     lv_obj_set_pos(g_view_meta, 80, 22);
     lv_obj_set_width(g_view_meta, 320);
 
-    lv_obj_t * hint = shelf_ui_label(g_view_bottom, "左右滑动切换 · 点击隐藏",
-                                     SHELF_FONT_CAPTION, 0xA8A39A);
+    lv_obj_t * hint = shelf_ui_label(g_view_bottom, "左右滑动切换 · 下拉返回 · 点击隐藏",
+                                     SHELF_FONT_CAPTION, SHELF_DARK_ON_VARIANT);
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(hint, 80, 48);
     lv_obj_set_width(hint, 320);

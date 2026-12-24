@@ -1,8 +1,11 @@
 /* Host preview: renders a few Shelf states to raw RGB565 frames so layout and
  * animations can be checked on a PC without touching a device. */
 #include "shelf.h"
+#include "shelf_theme.h"
+#include "shelf_services.h"
 #include "shelf_music_style.h"
 #include "shelf_music_ui.h"
+#include "shelf_eq_ui.h"
 #include "shelf_notify.h"
 #include "shelf_notify_ui.h"
 #include "shelf_drawer.h"
@@ -15,6 +18,7 @@
 #include "shelf_notes.h"
 
 void shelf_settings_preview_scroll(int y);
+void shelf_settings_preview_open(const char * page_id);
 
 #include <malloc.h>
 #include <stdio.h>
@@ -109,35 +113,100 @@ static bool open_settings_item(const char * group, const char * item)
     return true;
 }
 
-static void write_fake_playing_state(void)
+static void seed_preview_music_library(void)
 {
     if (getenv("SHELF_PREVIEW_KEEP_STATE")) return;
-    FILE * f = fopen("/tmp/shelfd.state", "w");
-    if (!f) return;
-    fprintf(f, "state=playing\ntrack=1\ntotal=8\nscanning=0\n"
-               "position_ms=72000\nduration_ms=245000\n"
-               "title=test-heaac\nerror=\nmode=repeat_all\nrgain=off\n"
-               "queue=4\nqpos=1\n");
-    fclose(f);
-    f = fopen("/tmp/shelfd.queue", "w");
-    if (!f) return;
-    fprintf(f, "1\n2\n3\n0\n");
-    fclose(f);
+    const char * root = shelf_root();
+    if (!root || !root[0]) root = ".";
+
+    typedef struct {
+        const char * rel_path;
+        const char * title;
+        const char * artist;
+        const char * album;
+        unsigned long long dur_ms;
+        const char * fmt;
+        int track_no;
+        const char * album_artist;
+        int disc;
+        int year;
+    } seed_track_t;
+
+    static const seed_track_t k_tracks[] = {
+        {"music/Bill_Evans/01_Waltz_for_Debby.flac",   "Waltz for Debby",             "Bill Evans", "Waltz for Debby",              418000, "FLAC", 1, "Bill Evans", 1, 1961},
+        {"music/Bill_Evans/02_My_Foolish_Heart.flac",  "My Foolish Heart",            "Bill Evans", "Waltz for Debby",              296000, "FLAC", 2, "Bill Evans", 1, 1961},
+        {"music/Bill_Evans/03_Glorias_Step.flac",      "Gloria's Step",               "Bill Evans", "Sunday at the Village Vanguard", 369000, "FLAC", 1, "Bill Evans", 1, 1961},
+        {"music/Bill_Evans/04_Solar.flac",             "Solar",                       "Bill Evans", "Sunday at the Village Vanguard", 536000, "FLAC", 2, "Bill Evans", 1, 1961},
+        {"music/Jay_Chou/01_Nocturne.flac",            "夜曲",                        "周杰伦",     "十一月的萧邦",                  226000, "FLAC", 1, "周杰伦",     1, 2005},
+        {"music/Jay_Chou/02_Coral_Sea.flac",           "珊瑚海",                      "周杰伦",     "十一月的萧邦",                  254000, "FLAC", 2, "周杰伦",     1, 2005},
+        {"music/Jay_Chou/03_Simple_Love.flac",         "简单爱",                      "周杰伦",     "范特西",                        271000, "FLAC", 1, "周杰伦",     1, 2001},
+        {"music/Jay_Chou/04_Love_Before_BC.flac",      "爱在西元前",                  "周杰伦",     "范特西",                        234000, "FLAC", 2, "周杰伦",     1, 2001},
+        {"music/Miles_Davis/01_So_What.flac",          "So What",                     "Miles Davis","Kind of Blue",                 562000, "FLAC", 1, "Miles Davis",1, 1959},
+        {"music/Miles_Davis/02_Blue_in_Green.flac",    "Blue in Green",               "Miles Davis","Kind of Blue",                 337000, "FLAC", 2, "Miles Davis",1, 1959},
+        {"music/Eason_Chan/01_Fu_Kua.flac",            "浮夸",                        "陈奕迅",     "U87",                           283000, "FLAC", 1, "陈奕迅",     1, 2005},
+        {"music/Ryuichi_Sakamoto/01_Merry_Xmas.flac",  "Merry Christmas Mr. Lawrence","坂本龙一",   "Merry Christmas Mr. Lawrence",  278000, "FLAC", 1, "坂本龙一",   1, 1983},
+        {"music/Ryuichi_Sakamoto/02_Andata.flac",      "andata",                      "坂本龙一",   "async",                         271000, "FLAC", 1, "坂本龙一",   1, 2017},
+        {"music/Adele/01_Rolling_in_the_Deep.flac",    "Rolling in the Deep",         "Adele",      "21",                            228000, "FLAC", 1, "Adele",      1, 2011},
+        {"music/Radiohead/01_Paranoid_Android.flac",   "Paranoid Android",            "Radiohead",  "OK Computer",                   387000, "FLAC", 1, "Radiohead",  1, 1997},
+        {"music/Faye_Wong/01_Cambrian.flac",           "寒武纪",                      "王菲",       "寓言",                          316000, "FLAC", 1, "王菲",       1, 2000},
+        {"music/Bach/01_Goldberg_Aria.flac",           "Goldberg Variations: Aria",   "J.S. Bach",  "Goldberg Variations",           298000, "FLAC", 1, "J.S. Bach",  1, 1981},
+    };
+    const int n = (int) (sizeof(k_tracks) / sizeof(k_tracks[0]));
+
+    FILE * lf = fopen("/tmp/shelfd.list", "w");
+    if (lf) {
+        for (int i = 0; i < n; i++) {
+            const seed_track_t * t = &k_tracks[i];
+            fprintf(lf, "%s/%s\t%s\t%s\t%s\t%llu\t%s\t%d\t%s\t%d\t%d\n",
+                    root, t->rel_path, t->title, t->artist, t->album,
+                    t->dur_ms, t->fmt, t->track_no, t->album_artist,
+                    t->disc, t->year);
+        }
+        fclose(lf);
+    }
+
+    FILE * sf = fopen("/tmp/shelfd.state", "w");
+    if (sf) {
+        fprintf(sf,
+                "state=playing\ntrack=0\ntotal=%d\nscanning=0\n"
+                "position_ms=142000\nduration_ms=418000\n"
+                "title=Waltz for Debby\n"
+                "path=%s/music/Bill_Evans/01_Waltz_for_Debby.flac\n"
+                "artist=Bill Evans\nalbum=Waltz for Debby\ntrack_no=1\n"
+                "error=\nmode=repeat_all\nrgain=off\n"
+                "queue=6\nqpos=0\n"
+                "prev_track=8\nprev_title=So What\nprev_artist=Miles Davis\n"
+                "next_track=4\nnext_title=夜曲\nnext_artist=周杰伦\n",
+                n, root);
+        fclose(sf);
+    }
+
+    FILE * qf = fopen("/tmp/shelfd.queue", "w");
+    if (qf) {
+        fprintf(qf, "0\n4\n8\n10\n11\n13\n");
+        fclose(qf);
+    }
+    shelf_svc_invalidate_states();
+}
+
+static void write_fake_playing_state(void)
+{
+    seed_preview_music_library();
 }
 
 static void write_fake_home_state(void)
 {
-    FILE * f = fopen("/tmp/shelfd.state", "w");
-    if (!f) return;
-    fprintf(f, "state=playing\ntrack=9\ntotal=18\nscanning=0\n"
-               "position_ms=1200\nduration_ms=4048\n"
-               "title=内嵌封面歌词 MP3\nerror=\nmode=repeat_all\nrgain=off\n"
-               "queue=1\nqpos=0\n");
-    fclose(f);
-    f = fopen("/tmp/shelfd.queue", "w");
-    if (!f) return;
-    fprintf(f, "9\n");
-    fclose(f);
+    seed_preview_music_library();
+}
+
+static void reset_preview_theme(void)
+{
+    if (shelf_theme_preset_get() != SHELF_THEME_PRESET_DAYLIGHT) {
+        shelf_theme_preset_set(SHELF_THEME_PRESET_DAYLIGHT);
+    }
+    if (shelf_theme_accent_get() != SHELF_THEME_ACCENT_TERRACOTTA) {
+        shelf_theme_accent_set(SHELF_THEME_ACCENT_TERRACOTTA);
+    }
 }
 
 static void save(const char * dir, const char * name)
@@ -246,7 +315,7 @@ static void bench_advance(int ms, bool record)
 
 static void bench_close_app(void)
 {
-    click_at(240, 780);
+    shelf_ui_close_app();
     bench_advance(600, true);
 }
 
@@ -467,12 +536,231 @@ int main(int argc, char ** argv)
     lv_display_set_buffers(disp, frame, NULL, sizeof(frame), LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, flush_noop);
 
+    seed_preview_music_library();
     shelf_ui_init(disp);
 
     if (strcmp(only, "bench") == 0) {
         int cycles = argc > 3 ? atoi(argv[3]) : 5;
         if (cycles < 1) cycles = 1;
         return run_bench(cycles);
+    }
+
+    /* ---------------- v3 Theme Suite ---------------- */
+    if (strcmp(only, "theme-page") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("settings");
+        advance(800);
+        shelf_settings_preview_open("theme");
+        advance(400);
+        save(dir, "theme_page.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "dark-home") == 0 || strcmp(only, "dark-drawer") == 0 ||
+        strcmp(only, "dark-music") == 0 || strcmp(only, "dark-artists") == 0 ||
+        strcmp(only, "dark-settings") == 0 || strcmp(only, "dark-theme-page") == 0 ||
+        strcmp(only, "dark-notes") == 0 || strcmp(only, "dark-clock") == 0 ||
+        strcmp(only, "dark-files") == 0 || strcmp(only, "dark-calc") == 0 ||
+        strcmp(only, "dark-gallery") == 0 ||
+        strcmp(only, "studio-music") == 0 || strcmp(only, "paper-home") == 0) {
+        int preset = SHELF_THEME_PRESET_OBSIDIAN;
+        if (strcmp(only, "studio-music") == 0) preset = SHELF_THEME_PRESET_STUDIO;
+        else if (strcmp(only, "paper-home") == 0) preset = SHELF_THEME_PRESET_PAPER;
+
+        shelf_theme_preset_set(preset);
+        shelf_preview_show_page(0);
+        advance(300);
+
+        if (strcmp(only, "dark-home") == 0) {
+            save(dir, "dark_home.raw");
+        } else if (strcmp(only, "paper-home") == 0) {
+            save(dir, "paper_home.raw");
+        } else if (strcmp(only, "dark-drawer") == 0) {
+            shelf_drawer_open();
+            advance(500);
+            save(dir, "dark_drawer.raw");
+        } else if (strcmp(only, "dark-music") == 0 || strcmp(only, "studio-music") == 0) {
+            shelf_preview_open_app("music");
+            advance(1400);
+            save(dir, strcmp(only, "studio-music") == 0 ? "studio_music.raw" : "dark_music.raw");
+        } else if (strcmp(only, "dark-artists") == 0) {
+            shelf_preview_open_app("music");
+            advance(1000);
+            if (!click_label("艺人")) click_at(184, 712);
+            advance(1200);
+            save(dir, "dark_artists.raw");
+        } else if (strcmp(only, "dark-settings") == 0) {
+            shelf_preview_open_app("settings");
+            advance(800);
+            save(dir, "dark_settings.raw");
+        } else if (strcmp(only, "dark-theme-page") == 0) {
+            shelf_preview_open_app("settings");
+            advance(800);
+            shelf_settings_preview_open("theme");
+            advance(400);
+            save(dir, "dark_theme_page.raw");
+        } else if (strcmp(only, "dark-notes") == 0) {
+            shelf_notes_init();
+            shelf_note_info_t existing[4];
+            if (shelf_notes_list(existing, 4) == 0) {
+                shelf_notes_save(NULL, "HiBy R1 调音记录",
+                                 "IE200 搭配 Warm Alabaster 曲线：低频 +1.5dB，人声微前凸。",
+                                 NULL, 0);
+            }
+            shelf_preview_open_app("notes");
+            advance(900);
+            save(dir, "dark_notes.raw");
+        } else if (strcmp(only, "dark-clock") == 0) {
+            shelf_preview_open_app("clock");
+            advance(900);
+            save(dir, "dark_clock.raw");
+        } else if (strcmp(only, "dark-files") == 0) {
+            shelf_preview_open_app("files");
+            advance(900);
+            save(dir, "dark_files.raw");
+        } else if (strcmp(only, "dark-calc") == 0) {
+            shelf_preview_open_app("calculator");
+            advance(800);
+            save(dir, "dark_calc.raw");
+        } else if (strcmp(only, "dark-gallery") == 0) {
+            shelf_preview_open_app("photos");
+            advance(1400);
+            save(dir, "dark_gallery.raw");
+        }
+        reset_preview_theme();
+        return 0;
+    }
+
+    /* ---------------- v3 Flagship Interactions ---------------- */
+    if (strcmp(only, "music-artist-detail") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("music");
+        advance(1000);
+        shelf_music_ui_preview_artist_detail(1); /* Bill Evans (2 albums + active spotlight) */
+        advance(1200);
+        save(dir, "music_artist_detail.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "music-browse-collapsed") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("music");
+        advance(1000);
+        shelf_music_ui_preview_browse_scroll(140);
+        advance(400);
+        save(dir, "music_browse_collapsed.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "music-hero-peek") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("music");
+        advance(1200);
+        shelf_music_ui_preview_hero_peek(-145);
+        advance(200);
+        save(dir, "music_hero_peek.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "music-mini-peek") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("music");
+        advance(1000);
+        shelf_music_ui_preview_mini_peek(-145);
+        advance(200);
+        save(dir, "music_mini_peek.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "music-wps-peek") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("music");
+        advance(1000);
+        shelf_music_ui_preview_wps_peek(-145);
+        advance(300);
+        save(dir, "music_wps_peek.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "eq-drag-loupe") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("settings");
+        advance(800);
+        open_settings_item("音频", "音效");
+        advance(600);
+        shelf_eq_ui_preview_drag_band(2);
+        advance(200);
+        save(dir, "eq_drag_loupe.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "ime-key-popup") == 0) {
+        shelf_preview_show_page(0);
+        advance(200);
+        shelf_preview_open_app("notes");
+        advance(900);
+        click_label("新建");
+        advance(600);
+        lv_obj_t * ta = find_textarea(lv_screen_active());
+        if (ta) lv_obj_send_event(ta, LV_EVENT_CLICKED, NULL);
+        advance(500);
+        shelf_ime_preview_press_key("g");
+        advance(200);
+        save(dir, "ime_key_popup.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "volume-hud") == 0) {
+        shelf_preview_show_page(0);
+        advance(300);
+        shelf_ui_preview_volume_hud(76, false, 85);
+        advance(150);
+        save(dir, "volume_hud.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "drawer-peek") == 0) {
+        shelf_preview_show_page(0);
+        advance(300);
+        shelf_drawer_open();
+        advance(500);
+        shelf_drawer_preview_peek(-145);
+        advance(200);
+        save(dir, "drawer_peek.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "notify-swipe") == 0) {
+        shelf_preview_show_page(0);
+        advance(300);
+        shelf_notify_clear_all();
+        shelf_notify_post("music", NULL, "音乐", "已切换至 Bill Evans · Waltz for Debby", 1);
+        shelf_notify_post("calculator", NULL, "计算器", "12 × 3 + 4 = 40", 1);
+        advance(400);
+        shelf_drawer_open_notifications();
+        advance(600);
+        shelf_notify_preview_swipe(0, -145);
+        advance(200);
+        save(dir, "notify_swipe.raw");
+        return 0;
+    }
+
+    if (strcmp(only, "lock-peek") == 0) {
+        shelf_preview_show_page(0);
+        advance(300);
+        shelf_lockscreen_lock_now();
+        advance(500);
+        shelf_lockscreen_preview_peek(-145);
+        advance(200);
+        save(dir, "lock_peek.raw");
+        return 0;
     }
 
     if (strcmp(only, "home-cc") == 0) {
@@ -492,9 +780,8 @@ int main(int argc, char ** argv)
         shelf_preview_open_app("settings");
         advance(900);
         shelf_log("preview: app chrome before close");
-        bool hit = click_at(240, 780);
+        shelf_ui_close_app();
         advance(900);
-        shelf_log("preview: app close hit=%d", hit ? 1 : 0);
         save(dir, "app_chrome_closed.raw");
         return 0;
     }
@@ -1025,7 +1312,7 @@ int main(int argc, char ** argv)
         advance(1200);
         if (!click_label(strcmp(only, "music-artists") == 0 ? "艺人" : "曲库"))
             click_at(strcmp(only, "music-artists") == 0 ? 184 : 296, 712);
-        advance(600);
+        advance(1200);
         save(dir, strcmp(only, "music-artists") == 0 ? "music_artists.raw"
                                                      : "music_library.raw");
         return 0;

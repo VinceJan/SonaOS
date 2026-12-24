@@ -44,6 +44,12 @@ typedef struct {
     int sleep_rem;        /* remaining seconds (timer or current track) */
     bool sleep_shutdown;  /* true if shutdown requested on sleep fire */
     uint32_t sleep_fired; /* monotonically incremented when sleep fires */
+    int prev_track;       /* -1 if unavailable */
+    int next_track;       /* -1 if unavailable */
+    char prev_title[256];
+    char prev_artist[SHELF_ARTIST_LEN];
+    char next_title[256];
+    char next_artist[SHELF_ARTIST_LEN];
 } shelf_audio_state_t;
 
 /* One row of /tmp/shelfd.list. */
@@ -57,6 +63,7 @@ typedef struct {
     char format[8];
     int track;
     int disc;
+    int year;
 } shelf_audio_track_t;
 
 /* Send one command line to shelf-musicd. Returns 0 when accepted. */

@@ -67,8 +67,8 @@ static const calc_key_def_t k_keys[ACT_COUNT] = {
 #define CALC_GAP_X       12
 #define CALC_GAP_Y       10
 #define CALC_KEY_RAD     SHELF_RAD_LG
-#define CALC_EXPR_COLOR  0x5C5852
-#define CALC_INK_COLOR   SHELF_COL_INK_PILL
+#define CALC_EXPR_COLOR  SHELF_COL_ON_SURFACE_VARIANT
+#define CALC_INK_COLOR   SHELF_COL_ON_SURFACE
 
 typedef struct {
     int t;
@@ -76,29 +76,47 @@ typedef struct {
     int result_y_end;
 } calc_anim_t;
 
+typedef struct {
+    bool    tracking;
+    bool    active;
+    int32_t start_x;
+    int32_t start_y;
+    int32_t last_dx;
+} calc_swipe_t;
+
 static bool g_styles_init;
+static uint32_t s_theme_gen;
 static lv_style_t s_key_digit_pressed;
 static lv_style_t s_key_op;
 static lv_style_t s_key_op_pressed;
 static lv_style_t s_key_eq;
 
 static calculator_t g_calc;
+static lv_obj_t * g_display_card;
 static lv_obj_t * g_expr_big;
 static lv_obj_t * g_expr_small;
 static lv_obj_t * g_result;
 static calc_anim_t g_anim;
 static bool g_anim_active;
+static calc_swipe_t g_swipe;
 
 static void ensure_calc_styles(void)
 {
-    if (g_styles_init) return;
     if (!g_shelf_styles.initialized) shelf_theme_init();
+    uint32_t gen = shelf_theme_generation();
+    if (g_styles_init && s_theme_gen == gen) return;
 
-    lv_style_init(&s_key_digit_pressed);
+    if (!g_styles_init) {
+        lv_style_init(&s_key_digit_pressed);
+        lv_style_init(&s_key_op);
+        lv_style_init(&s_key_op_pressed);
+        lv_style_init(&s_key_eq);
+        g_styles_init = true;
+    }
+
     lv_style_set_bg_color(&s_key_digit_pressed, lv_color_hex(SHELF_COL_SURFACE_CONTAINER));
     lv_style_set_bg_opa(&s_key_digit_pressed, LV_OPA_COVER);
 
-    lv_style_init(&s_key_op);
     lv_style_set_bg_color(&s_key_op, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER));
     lv_style_set_bg_opa(&s_key_op, LV_OPA_COVER);
     lv_style_set_radius(&s_key_op, CALC_KEY_RAD);
@@ -106,13 +124,11 @@ static void ensure_calc_styles(void)
     lv_style_set_shadow_width(&s_key_op, 0);
     lv_style_set_pad_all(&s_key_op, 0);
 
-    lv_style_init(&s_key_op_pressed);
     lv_style_set_bg_color(&s_key_op_pressed,
                           lv_color_hex(shelf_color_mix_hex(SHELF_COL_PRIMARY,
                                                            SHELF_COL_PRIMARY_CONTAINER, 18)));
     lv_style_set_bg_opa(&s_key_op_pressed, LV_OPA_COVER);
 
-    lv_style_init(&s_key_eq);
     lv_style_set_bg_color(&s_key_eq, lv_color_hex(SHELF_COL_PRIMARY));
     lv_style_set_bg_opa(&s_key_eq, LV_OPA_COVER);
     lv_style_set_radius(&s_key_eq, CALC_KEY_RAD);
@@ -120,7 +136,7 @@ static void ensure_calc_styles(void)
     lv_style_set_shadow_width(&s_key_eq, 0);
     lv_style_set_pad_all(&s_key_eq, 0);
 
-    g_styles_init = true;
+    s_theme_gen = gen;
 }
 
 static int lerp_i(int a, int b, int t)
@@ -191,29 +207,45 @@ static void cancel_anim(void)
         lv_anim_delete(&g_anim, NULL);
         g_anim_active = false;
     }
+    if (g_expr_big) shelf_anim_cancel(g_expr_big);
+    if (g_result) shelf_anim_cancel(g_result);
+    if (g_display_card) {
+        shelf_anim_cancel(g_display_card);
+        lv_obj_set_style_border_color(g_display_card, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+    }
 }
 
-static void apply_anim_values(int t)
+static lv_opa_t clamp_opa_i(int v)
 {
-    if (t < 0) t = 0;
-    if (t > 1000) t = 1000;
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (lv_opa_t) v;
+}
+
+static void apply_anim_values(int t_raw)
+{
+    int tc = t_raw;
+    if (tc < 0) tc = 0;
+    if (tc > 1000) tc = 1000;
+
     if (g_expr_big) {
-        int y = lerp_i(102, 24, t);
-        int opa = 255 - (t > 500 ? 255 * (t - 500) / 500 : 0);
+        int y = lerp_i(102, 24, tc);
+        int opa = 255 - (tc > 500 ? 255 * (tc - 500) / 500 : 0);
         lv_obj_set_y(g_expr_big, y);
-        lv_obj_set_style_opa(g_expr_big, (lv_opa_t) opa, 0);
+        lv_obj_set_style_opa(g_expr_big, clamp_opa_i(opa), 0);
     }
     if (g_expr_small) {
-        int y = lerp_i(48, 28, t);
-        int opa = t * 255 / 1000;
+        int y = lerp_i(48, 28, tc);
+        int opa = tc * 255 / 1000;
         lv_obj_set_y(g_expr_small, y);
-        lv_obj_set_style_opa(g_expr_small, (lv_opa_t) opa, 0);
+        lv_obj_set_style_opa(g_expr_small, clamp_opa_i(opa), 0);
     }
     if (g_result) {
-        int y = lerp_i(g_anim.result_y_start, g_anim.result_y_end, t);
-        int opa = t < 150 ? 0 : (t - 150) * 255 / 850;
+        /* Allow overshoot on Y for Q-tan spring leap while clamping opacity safely. */
+        int y = lerp_i(g_anim.result_y_start, g_anim.result_y_end, t_raw);
+        int opa = tc < 150 ? 0 : (tc - 150) * 255 / 850;
         lv_obj_set_y(g_result, y);
-        lv_obj_set_style_opa(g_result, (lv_opa_t) (opa > 255 ? 255 : opa), 0);
+        lv_obj_set_style_opa(g_result, clamp_opa_i(opa), 0);
     }
 }
 
@@ -240,7 +272,7 @@ static void anim_done_cb(lv_anim_t * anim)
     }
 }
 
-static void render_edit(void)
+static void render_edit_ex(bool subtle_settle)
 {
     cancel_anim();
     char pretty[CALC_EXPR_MAX * 2 + 16];
@@ -251,12 +283,19 @@ static void render_edit(void)
         if (f) lv_obj_set_style_text_font(g_expr_big, f, 0);
         lv_label_set_text(g_expr_big, pretty);
         lv_obj_set_y(g_expr_big, 102);
+        lv_obj_set_style_translate_x(g_expr_big, 0, 0);
         lv_obj_set_style_opa(g_expr_big, LV_OPA_COVER, 0);
         lv_obj_set_style_text_color(g_expr_big, lv_color_hex(CALC_INK_COLOR), 0);
         lv_obj_remove_flag(g_expr_big, LV_OBJ_FLAG_HIDDEN);
+        if (subtle_settle) {
+            shelf_anim_translate_x(g_expr_big, 4, 0, 90, SHELF_CURVE_EASE_OUT, NULL);
+        }
     }
     if (g_expr_small) lv_obj_add_flag(g_expr_small, LV_OBJ_FLAG_HIDDEN);
-    if (g_result) lv_obj_add_flag(g_result, LV_OBJ_FLAG_HIDDEN);
+    if (g_result) {
+        lv_obj_set_style_translate_x(g_result, 0, 0);
+        lv_obj_add_flag(g_result, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void render_result_animated(void)
@@ -270,6 +309,7 @@ static void render_result_animated(void)
 
     if (g_expr_big) {
         lv_label_set_text(g_expr_big, pretty);
+        lv_obj_set_style_translate_x(g_expr_big, 0, 0);
         lv_obj_set_style_text_color(g_expr_big, lv_color_hex(CALC_INK_COLOR), 0);
         lv_obj_remove_flag(g_expr_big, LV_OBJ_FLAG_HIDDEN);
     }
@@ -281,12 +321,13 @@ static void render_result_animated(void)
         lv_font_t * f = pick_display_font(res, is_err);
         if (f) lv_obj_set_style_text_font(g_result, f, 0);
         lv_label_set_text(g_result, res);
+        lv_obj_set_style_translate_x(g_result, 0, 0);
         lv_obj_set_style_text_color(g_result,
                                     lv_color_hex(is_err ? SHELF_COL_ERROR : CALC_INK_COLOR), 0);
         lv_obj_remove_flag(g_result, LV_OBJ_FLAG_HIDDEN);
     }
 
-    g_anim.result_y_start = 142;
+    g_anim.result_y_start = 134;
     g_anim.result_y_end = 98;
     g_anim.t = 0;
     apply_anim_values(0);
@@ -295,12 +336,107 @@ static void render_result_animated(void)
     lv_anim_init(&a);
     lv_anim_set_var(&a, &g_anim);
     lv_anim_set_values(&a, 0, 1000);
-    lv_anim_set_duration(&a, 220);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_duration(&a, SHELF_ANIM_SPRING_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
     lv_anim_set_exec_cb(&a, anim_exec_cb);
     lv_anim_set_completed_cb(&a, anim_done_cb);
     g_anim_active = true;
     lv_anim_start(&a);
+}
+
+static lv_obj_t * calc_active_readout(void)
+{
+    if (g_result && !lv_obj_has_flag(g_result, LV_OBJ_FLAG_HIDDEN)) return g_result;
+    return g_expr_big;
+}
+
+static void display_pulse_exec_cb(void * var, int32_t v)
+{
+    lv_obj_t * card = (lv_obj_t *) var;
+    if (!card || !lv_obj_is_valid(card)) return;
+    uint32_t col = shelf_color_mix_hex(SHELF_COL_PRIMARY, SHELF_COL_OUTLINE_SUBTLE, (uint8_t) v);
+    lv_obj_set_style_border_color(card, lv_color_hex(col), 0);
+}
+
+static void display_pulse_done_cb(lv_anim_t * a)
+{
+    lv_obj_t * card = (lv_obj_t *) a->var;
+    if (card && lv_obj_is_valid(card)) {
+        lv_obj_set_style_border_color(card, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+    }
+}
+
+static void display_swipe_cb(lv_event_t * e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        lv_indev_t * indev = lv_indev_active();
+        if (!indev) return;
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        g_swipe.tracking = true;
+        g_swipe.active = false;
+        g_swipe.start_x = pt.x;
+        g_swipe.start_y = pt.y;
+        g_swipe.last_dx = 0;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (!g_swipe.tracking) return;
+        lv_indev_t * indev = lv_indev_active();
+        if (!indev) return;
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        int32_t dx = pt.x - g_swipe.start_x;
+        int32_t dy = pt.y - g_swipe.start_y;
+        int32_t ady = dy < 0 ? -dy : dy;
+        g_swipe.last_dx = dx;
+
+        if (!g_swipe.active) {
+            if (dx < -10 && (-dx) * 10 > ady * 14) {
+                g_swipe.active = true;
+                lv_obj_t * tgt = calc_active_readout();
+                if (tgt) shelf_anim_cancel(tgt);
+            } else {
+                return;
+            }
+        }
+
+        int32_t nudge = dx / 3;
+        if (nudge < -24) nudge = -24;
+        if (nudge > 0) nudge = 0;
+        lv_obj_t * tgt = calc_active_readout();
+        if (tgt) lv_obj_set_style_translate_x(tgt, nudge, 0);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (!g_swipe.tracking) return;
+        bool was_active = g_swipe.active;
+        int32_t dx = g_swipe.last_dx;
+        g_swipe.tracking = false;
+        g_swipe.active = false;
+        g_swipe.last_dx = 0;
+        if (!was_active) return;
+
+        if (code == LV_EVENT_RELEASED && dx <= -48) {
+            calculator_backspace(&g_calc);
+            render_edit_ex(false);
+            if (g_expr_big) {
+                shelf_anim_translate_x(g_expr_big, -10, 0, 130, SHELF_CURVE_SPRING, NULL);
+            }
+            if (g_display_card) {
+                lv_anim_delete(g_display_card, NULL);
+                lv_anim_t pa;
+                lv_anim_init(&pa);
+                lv_anim_set_var(&pa, g_display_card);
+                lv_anim_set_values(&pa, 100, 0);
+                lv_anim_set_duration(&pa, 160);
+                lv_anim_set_path_cb(&pa, lv_anim_path_ease_out);
+                lv_anim_set_exec_cb(&pa, display_pulse_exec_cb);
+                lv_anim_set_completed_cb(&pa, display_pulse_done_cb);
+                lv_anim_start(&pa);
+            }
+        } else {
+            lv_obj_t * tgt = calc_active_readout();
+            if (tgt) shelf_anim_spring_reset(tgt, NULL);
+        }
+    }
 }
 
 static void button_cb(lv_event_t * e)
@@ -334,7 +470,7 @@ static void button_cb(lv_event_t * e)
     if (equals && (calculator_has_result(&g_calc) || calculator_is_error(&g_calc))) {
         render_result_animated();
     } else {
-        render_edit();
+        render_edit_ex(true);
     }
 }
 
@@ -380,6 +516,7 @@ static void make_key(lv_obj_t * parent, int index)
         break;
     }
 
+    shelf_ui_add_tactile(btn, SHELF_TACTILE_NUDGE);
     lv_obj_add_event_cb(btn, button_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) k->action);
 
     if (k->icon) {
@@ -401,8 +538,15 @@ static void build_view(lv_obj_t * parent, const shelf_app_t * app)
     lv_obj_t * hdr = shelf_ui_label(parent, title, SHELF_FONT_TITLE_LG, CALC_INK_COLOR);
     lv_obj_set_pos(hdr, SHELF_MARGIN_X, 48);
 
-    /* Generous Porcelain expression & result display card */
+    /* Generous Porcelain expression & result display card (swipe-left to backspace) */
     lv_obj_t * display = shelf_ui_card_create(parent, SHELF_MARGIN_X, 96, SHELF_CONTENT_W, 204);
+    g_display_card = display;
+    lv_obj_add_flag(display, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(display, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(display, display_swipe_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(display, display_swipe_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(display, display_swipe_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(display, display_swipe_cb, LV_EVENT_PRESS_LOST, NULL);
 
     g_expr_small = shelf_ui_label(display, "", SHELF_FONT_TITLE_MD, CALC_EXPR_COLOR);
     lv_obj_set_style_text_align(g_expr_small, LV_TEXT_ALIGN_RIGHT, 0);
@@ -432,20 +576,24 @@ static void build_view(lv_obj_t * parent, const shelf_app_t * app)
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
 {
     calculator_init(&g_calc);
+    g_display_card = NULL;
     g_expr_big = NULL;
     g_expr_small = NULL;
     g_result = NULL;
     g_anim_active = false;
+    memset(&g_swipe, 0, sizeof(g_swipe));
     build_view(parent, app);
-    render_edit();
+    render_edit_ex(false);
 }
 
 static void app_destroy(void)
 {
     cancel_anim();
+    g_display_card = NULL;
     g_expr_big = NULL;
     g_expr_small = NULL;
     g_result = NULL;
+    memset(&g_swipe, 0, sizeof(g_swipe));
 }
 
 static const shelf_app_ops_t g_calculator_ops = {

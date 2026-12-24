@@ -1,16 +1,16 @@
 # Build outputs
-build_host/
-build_target/
+/build_host/
+/build_target/
 shelf_stripped
 *.o
 
 # Staged dependencies & local preview runtime data
-lvgl/
-assets/fonts/
-apps/
-music/
-Pictures/
-data/
+/lvgl/
+/assets/fonts/
+/apps/
+/music/
+/Pictures/
+/data/
 *.cfg
-music.db
+/music.db
 *.raw

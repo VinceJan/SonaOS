@@ -1,5 +1,6 @@
 #include "shelf_ui_kit.h"
 #include "shelf_ime.h"
+#include "shelf_services.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +76,9 @@ static const lv_buttonmatrix_ctrl_t g_kb_ctrl_spec[] = {
     KB_NR(3), 2, 7, 2, KB_CHK(3)
 };
 
+#define IME_ANIM_SHOW_MS 180
+#define IME_ANIM_HIDE_MS 160
+
 static lv_obj_t * g_root;
 static lv_obj_t * g_kb_en;
 static lv_obj_t * g_kb_cn;
@@ -84,7 +88,11 @@ static lv_obj_t * g_cand_panel;
 static lv_obj_t * g_lang_btn;
 static lv_obj_t * g_lang_label;
 static lv_obj_t * g_hide_btn;
+static lv_obj_t * g_hide_icon;
 static lv_obj_t * g_target;
+static shelf_drag_bubble_t g_key_popup;
+static uint32_t g_popup_last_btn = LV_BUTTONMATRIX_BUTTON_NONE;
+static lv_obj_t * g_popup_last_kb;
 static bool g_cn;
 static bool g_open;
 static bool g_animating;
@@ -94,6 +102,146 @@ static int g_cand_page;
 static char g_cand_first[8];
 static lv_pinyin_dict_t * g_custom_dict;
 static shelf_ime_vis_cb_t g_vis_cb;
+
+static void hide_key_popup(void)
+{
+    g_popup_last_btn = LV_BUTTONMATRIX_BUTTON_NONE;
+    g_popup_last_kb = NULL;
+    shelf_ui_drag_bubble_hide(&g_key_popup, false);
+}
+
+static bool key_should_popup(lv_obj_t * kb, uint32_t btn_id, const char * txt)
+{
+    if (!kb || !txt || !txt[0]) return false;
+    if (lv_buttonmatrix_has_button_ctrl(kb, btn_id, LV_BUTTONMATRIX_CTRL_HIDDEN)) return false;
+    if (strcmp(txt, " ") == 0 || strcmp(txt, "Space") == 0 || strcmp(txt, "空格") == 0 ||
+        strcmp(txt, "123") == 0 || strcmp(txt, "abc") == 0 || strcmp(txt, "确认") == 0 ||
+        strcmp(txt, LV_SYMBOL_UP) == 0 || strcmp(txt, LV_SYMBOL_BACKSPACE) == 0 ||
+        strcmp(txt, LV_SYMBOL_NEW_LINE) == 0) {
+        return false;
+    }
+    return true;
+}
+
+static int kb_btn_width_units(lv_obj_t * kb, uint32_t btn_id)
+{
+    int w = 0;
+    if (lv_buttonmatrix_has_button_ctrl(kb, btn_id, (lv_buttonmatrix_ctrl_t) 1)) w |= 1;
+    if (lv_buttonmatrix_has_button_ctrl(kb, btn_id, (lv_buttonmatrix_ctrl_t) 2)) w |= 2;
+    if (lv_buttonmatrix_has_button_ctrl(kb, btn_id, (lv_buttonmatrix_ctrl_t) 4)) w |= 4;
+    if (lv_buttonmatrix_has_button_ctrl(kb, btn_id, (lv_buttonmatrix_ctrl_t) 8)) w |= 8;
+    return w > 0 ? w : 1;
+}
+
+static bool kb_calc_key_anchor(lv_obj_t * kb, uint32_t target_id,
+                               int32_t * out_cx, int32_t * out_y)
+{
+    const char * const * map = lv_buttonmatrix_get_map(kb);
+    if (!map) return false;
+
+    int num_rows = 1;
+    int target_row = -1;
+    int row = 0;
+    uint32_t btn_id = 0;
+    uint32_t row_start_id = 0;
+    uint32_t target_row_start = 0;
+    uint32_t target_row_end = 0;
+
+    for (uint32_t m = 0; map[m] && map[m][0] != '\0'; m++) {
+        if (strcmp(map[m], "\n") == 0) {
+            if (target_row == row && target_row_end == 0) target_row_end = btn_id;
+            row++;
+            num_rows = row + 1;
+            row_start_id = btn_id;
+            continue;
+        }
+        if (btn_id == target_id) {
+            target_row = row;
+            target_row_start = row_start_id;
+        }
+        btn_id++;
+    }
+    if (target_row < 0) return false;
+    if (target_row_end == 0) target_row_end = btn_id;
+
+    int row_btn_cnt = (int) (target_row_end - target_row_start);
+    if (row_btn_cnt <= 0 || num_rows <= 0) return false;
+
+    int total_units = 0;
+    int units_before = 0;
+    int my_units = 1;
+    int col_idx = (int) (target_id - target_row_start);
+    for (uint32_t id = target_row_start; id < target_row_end; id++) {
+        int u = kb_btn_width_units(kb, id);
+        if (id < target_id) units_before += u;
+        else if (id == target_id) my_units = u;
+        total_units += u;
+    }
+    if (total_units <= 0) return false;
+
+    lv_area_t a;
+    lv_obj_get_coords(kb, &a);
+    int32_t kb_w = lv_area_get_width(&a);
+    int32_t kb_h = lv_area_get_height(&a);
+    if (kb_w <= 0 || kb_h <= 0) return false;
+
+    int32_t pad_top = lv_obj_get_style_pad_top(kb, 0);
+    int32_t pad_bottom = lv_obj_get_style_pad_bottom(kb, 0);
+    int32_t pad_left = lv_obj_get_style_pad_left(kb, 0);
+    int32_t pad_right = lv_obj_get_style_pad_right(kb, 0);
+    int32_t pad_row = lv_obj_get_style_pad_row(kb, 0);
+    int32_t pad_col = lv_obj_get_style_pad_column(kb, 0);
+
+    int32_t avail_h = kb_h - pad_top - pad_bottom - pad_row * (num_rows - 1);
+    int32_t row_h = avail_h / num_rows;
+    int32_t key_y = a.y1 + pad_top + target_row * (row_h + pad_row);
+
+    int32_t avail_w = kb_w - pad_left - pad_right - pad_col * (row_btn_cnt - 1);
+    int32_t key_x = a.x1 + pad_left + col_idx * pad_col + (units_before * avail_w) / total_units;
+    int32_t key_w = (my_units * avail_w) / total_units;
+
+    if (out_cx) *out_cx = key_x + key_w / 2;
+    if (out_y) *out_y = key_y;
+    return true;
+}
+
+static void show_key_popup_for(lv_obj_t * kb, uint32_t btn_id)
+{
+    if (!kb || btn_id == LV_BUTTONMATRIX_BUTTON_NONE) {
+        hide_key_popup();
+        return;
+    }
+    if (kb == g_popup_last_kb && btn_id == g_popup_last_btn && g_key_popup.visible) return;
+
+    const char * txt = lv_buttonmatrix_get_button_text(kb, btn_id);
+    if (!key_should_popup(kb, btn_id, txt)) {
+        hide_key_popup();
+        return;
+    }
+
+    int32_t cx = 0, ky = 0;
+    if (!kb_calc_key_anchor(kb, btn_id, &cx, &ky)) {
+        hide_key_popup();
+        return;
+    }
+
+    g_popup_last_kb = kb;
+    g_popup_last_btn = btn_id;
+    shelf_ui_drag_bubble_show(&g_key_popup, cx, ky, txt, NULL, 0);
+}
+
+static void kb_popup_event_cb(lv_event_t * e)
+{
+    lv_obj_t * kb = lv_event_get_current_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING) {
+        if (!g_open) return;
+        uint32_t btn_id = lv_buttonmatrix_get_selected_button(kb);
+        show_key_popup_for(kb, btn_id);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        hide_key_popup();
+    }
+}
 
 static void notify_vis_cb(bool open)
 {
@@ -369,10 +517,80 @@ static void update_lang_button(void)
     lv_obj_set_style_bg_opa(g_lang_btn, LV_OPA_COVER, 0);
 }
 
+static void refresh_kb_colors(lv_obj_t * kb)
+{
+    if (!kb || !lv_obj_is_valid(kb)) return;
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_SURFACE_CARD), LV_PART_ITEMS);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_SURFACE), LV_PART_ITEMS);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), LV_PART_ITEMS);
+
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                              LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_PRIMARY),
+                                  LV_PART_ITEMS | LV_STATE_CHECKED);
+
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                              LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_PRIMARY),
+                                  LV_PART_ITEMS | LV_STATE_PRESSED);
+}
+
+static void apply_ime_theme(void * ud)
+{
+    (void) ud;
+    if (!g_root || !lv_obj_is_valid(g_root)) return;
+
+    lv_obj_set_style_bg_color(g_root, lv_color_hex(SHELF_COL_SURFACE_CONTAINER), 0);
+    lv_obj_set_style_border_color(g_root, lv_color_hex(SHELF_COL_OUTLINE), 0);
+
+    if (g_cand_host && lv_obj_is_valid(g_cand_host)) {
+        lv_obj_set_style_bg_color(g_cand_host, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
+        lv_obj_set_style_border_color(g_cand_host, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+    }
+    if (g_hide_btn && lv_obj_is_valid(g_hide_btn)) {
+        lv_obj_set_style_bg_color(g_hide_btn, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
+        lv_obj_set_style_border_color(g_hide_btn, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
+    }
+    if (g_hide_icon && lv_obj_is_valid(g_hide_icon)) {
+        lv_obj_set_style_image_recolor(g_hide_icon, lv_color_hex(SHELF_COL_ON_SURFACE_VARIANT), 0);
+    }
+
+    update_lang_button();
+    refresh_kb_colors(g_kb_en);
+    refresh_kb_colors(g_kb_cn);
+
+    if (g_cand_panel && lv_obj_is_valid(g_cand_panel)) {
+        lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(SHELF_COL_ON_SURFACE), LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(g_cand_panel, lv_color_hex(SHELF_COL_SURFACE_LOW), LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(g_cand_panel, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                                  LV_PART_ITEMS | LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                    LV_PART_ITEMS | LV_STATE_PRESSED);
+    }
+
+    if (g_key_popup.box && lv_obj_is_valid(g_key_popup.box)) {
+        g_key_popup.last_bg = SHELF_COL_SURFACE_CARD;
+        lv_obj_set_style_bg_color(g_key_popup.box, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
+        lv_obj_set_style_border_color(g_key_popup.box, lv_color_hex(SHELF_COL_PRIMARY), 0);
+    }
+    if (g_key_popup.lbl && lv_obj_is_valid(g_key_popup.lbl)) {
+        lv_obj_set_style_text_color(g_key_popup.lbl, lv_color_hex(SHELF_COL_ON_SURFACE), 0);
+    }
+
+    if (g_open) lv_obj_invalidate(g_root);
+}
+
 static void show_anim_done(lv_anim_t * a)
 {
     (void) a;
     g_animating = false;
+    if (!g_open && g_root && lv_obj_is_valid(g_root)) {
+        lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void animate_to(bool open)
@@ -380,7 +598,7 @@ static void animate_to(bool open)
     if (!g_root) return;
     g_animating = true;
     shelf_anim_move_y(g_root, open ? IME_Y : SHELF_H,
-                      open ? SHELF_ANIM_SHEET_MS : 150, show_anim_done);
+                      open ? IME_ANIM_SHOW_MS : IME_ANIM_HIDE_MS, show_anim_done);
 }
 
 static void apply_keyboard_target(lv_obj_t * ta)
@@ -391,6 +609,7 @@ static void apply_keyboard_target(lv_obj_t * ta)
 
 static void switch_language(bool cn)
 {
+    hide_key_popup();
     if (g_cn != cn) reset_pinyin_ime();
     g_cn = cn;
     if (g_kb_en) {
@@ -419,7 +638,13 @@ void shelf_ime_show(lv_obj_t * textarea)
     if (!g_root) return;
     if (!textarea) textarea = g_target;
     if (!textarea || !lv_obj_is_valid(textarea)) return;
+    hide_key_popup();
+
     bool was_open = g_open;
+    bool was_animating = g_animating;
+    lv_anim_delete(g_root, NULL);
+    g_animating = false;
+
     if (g_target != textarea) reset_pinyin_ime();
     g_target = textarea;
     apply_keyboard_target(textarea);
@@ -427,7 +652,8 @@ void shelf_ime_show(lv_obj_t * textarea)
     lv_obj_move_foreground(g_root);
     g_open = true;
     switch_language(g_cn);
-    if (g_animating) {
+    if (was_animating) {
+        /* Seamless reversal if interrupting an active slide-down */
         animate_to(true);
     } else if (!was_open) {
         lv_obj_set_y(g_root, SHELF_H);
@@ -441,15 +667,20 @@ void shelf_ime_show(lv_obj_t * textarea)
 void shelf_ime_hide(void)
 {
     if (!g_root) return;
+    hide_key_popup();
     bool was_open = g_open;
     reset_pinyin_ime();
     g_open = false;
     if (g_cand_panel) lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
     if (g_kb_en) lv_keyboard_set_textarea(g_kb_en, NULL);
     if (g_kb_cn) lv_keyboard_set_textarea(g_kb_cn, NULL);
-    lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
     g_target = NULL;
-    if (was_open) notify_vis_cb(false);
+    if (was_open) {
+        notify_vis_cb(false);
+        animate_to(false);
+    } else if (!g_animating) {
+        lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 bool shelf_ime_is_open(void)
@@ -496,6 +727,33 @@ void shelf_ime_preview_type(const char * letters)
             lv_obj_send_event(g_kb_cn, LV_EVENT_VALUE_CHANGED, NULL);
             break;
         }
+    }
+}
+
+void shelf_ime_preview_press_key(const char * key)
+{
+    if (!key || !key[0]) {
+        hide_key_popup();
+        return;
+    }
+    lv_obj_t * kb = g_cn ? g_kb_cn : g_kb_en;
+    if (!kb || !g_root) return;
+    lv_obj_update_layout(g_root);
+    lv_obj_update_layout(kb);
+
+    const char * const * map = lv_buttonmatrix_get_map(kb);
+    if (!map) return;
+    uint32_t btn_id = 0;
+    for (uint32_t m = 0; map[m] && map[m][0] != '\0'; m++) {
+        if (strcmp(map[m], "\n") == 0) continue;
+        if (strcmp(map[m], key) == 0 &&
+            !lv_buttonmatrix_has_button_ctrl(kb, btn_id, LV_BUTTONMATRIX_CTRL_HIDDEN)) {
+            lv_buttonmatrix_set_selected_button(kb, btn_id);
+            g_popup_last_btn = LV_BUTTONMATRIX_BUTTON_NONE;
+            show_key_popup_for(kb, btn_id);
+            return;
+        }
+        btn_id++;
     }
 }
 #endif
@@ -603,9 +861,9 @@ void shelf_ime_init(void)
     lv_obj_set_style_border_color(g_hide_btn, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
     lv_obj_add_style(g_hide_btn, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
     lv_obj_add_event_cb(g_hide_btn, hide_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * hi = shelf_ui_icon(g_hide_btn, "keyboard_hide", 0, 0, 24,
-                                  SHELF_COL_ON_SURFACE_VARIANT);
-    lv_obj_center(hi);
+    g_hide_icon = shelf_ui_icon(g_hide_btn, "keyboard_hide", 0, 0, 24,
+                                SHELF_COL_ON_SURFACE_VARIANT);
+    lv_obj_center(g_hide_icon);
 
     /* English 10-column mobile keyboard */
     g_kb_en = lv_keyboard_create(g_root);
@@ -616,6 +874,10 @@ void shelf_ime_init(void)
     lv_keyboard_set_map(g_kb_en, LV_KEYBOARD_MODE_USER_1, g_kb_map_cn_lc, g_kb_ctrl_lc);
     style_keyboard(g_kb_en);
     lv_obj_add_event_cb(g_kb_en, shelf_kb_pre_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(g_kb_en, kb_popup_event_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_kb_en, kb_popup_event_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_kb_en, kb_popup_event_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_kb_en, kb_popup_event_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(g_kb_en, kb_done_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(g_kb_en, kb_done_cb, LV_EVENT_CANCEL, NULL);
 
@@ -625,9 +887,16 @@ void shelf_ime_init(void)
     style_keyboard(g_kb_cn);
     lv_keyboard_set_mode(g_kb_cn, LV_KEYBOARD_MODE_USER_1);
     lv_obj_add_event_cb(g_kb_cn, shelf_kb_pre_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(g_kb_cn, kb_popup_event_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_kb_cn, kb_popup_event_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_kb_cn, kb_popup_event_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_kb_cn, kb_popup_event_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(g_kb_cn, kb_done_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(g_kb_cn, kb_done_cb, LV_EVENT_CANCEL, NULL);
     lv_obj_add_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
+
+    /* Floating Porcelain keycap preview bubble on lv_layer_top() so row-0 keys pop cleanly */
+    shelf_ui_drag_bubble_init(&g_key_popup, lv_layer_top(), SHELF_BUBBLE_KEYCAP, false);
 
     g_ime = lv_ime_pinyin_create(g_root);
     lv_font_t * cand_font = g_font_18 ? g_font_18 : SHELF_FONT_BODY;
@@ -671,4 +940,5 @@ void shelf_ime_init(void)
     update_lang_button();
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
     g_open = false;
+    shelf_svc_add_theme_listener(apply_ime_theme, NULL);
 }

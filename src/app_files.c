@@ -5,6 +5,7 @@
 #include "shelf_image.h"
 #include "shelf_ime.h"
 #include "shelf_otg.h"
+#include "shelf_services.h"
 #include "shelf_ui_kit.h"
 #include "shelf_video.h"
 #include "shelf_icon.h"
@@ -25,11 +26,7 @@
 #define FILE_ROW_H        72
 #define FILE_POOL_SLOTS   12
 #define FILE_LIST_Y       192
-#define FILE_LIST_H       (SHELF_HOME_SAFE_Y - FILE_LIST_Y) /* 562 px */
 #define FILE_CRUMB_MAX    12
-
-extern void shelf_ui_show_toast(const char * msg);
-extern void shelf_ui_register_back_handler(bool (*fn)(void));
 
 typedef struct {
     char     name[FILE_NAME_MAX];
@@ -52,11 +49,13 @@ typedef struct {
 static lv_obj_t *      g_parent;
 static lv_obj_t *      g_subtitle;
 static lv_obj_t *      g_crumb_bar;
+static lv_obj_t *      g_new_folder_btn;
 static lv_obj_t *      g_list;
 static lv_obj_t *      g_card;
 static lv_obj_t *      g_empty;
 static lv_obj_t *      g_modal;
 static lv_obj_t *      g_modal_input;
+static shelf_collapsible_header_t g_collapsible;
 
 static file_row_slot_t g_pool[FILE_POOL_SLOTS];
 
@@ -177,13 +176,18 @@ static void close_modal(void)
     g_action_idx = -1;
 }
 
-static void refresh_dir(void);
+static void refresh_dir_ex(int nav_dir);
 
-static void navigate_to(const char * path)
+static void refresh_dir(void)
+{
+    refresh_dir_ex(0);
+}
+
+static void navigate_to_dir(const char * path, int dir)
 {
     if (!path || !path[0]) return;
     snprintf(g_dir, sizeof(g_dir), "%s", path);
-    refresh_dir();
+    refresh_dir_ex(dir);
 }
 
 static void go_parent(void)
@@ -197,7 +201,7 @@ static void go_parent(void)
     if (slash == tmp) tmp[1] = '\0';
     else *slash = '\0';
     if (strlen(tmp) < rl) snprintf(tmp, sizeof(tmp), "%s", g_root);
-    navigate_to(tmp);
+    navigate_to_dir(tmp, -1);
 }
 
 static void crumb_back_cb(lv_event_t * e)
@@ -211,7 +215,8 @@ static void crumb_jump_cb(lv_event_t * e)
     lv_event_stop_bubbling(e);
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= FILE_CRUMB_MAX || !g_crumb_paths[idx][0]) return;
-    navigate_to(g_crumb_paths[idx]);
+    if (strcmp(g_crumb_paths[idx], g_dir) == 0) return;
+    navigate_to_dir(g_crumb_paths[idx], -1);
 }
 
 static void rebuild_breadcrumbs(void)
@@ -342,14 +347,14 @@ static void open_entry_by_index(int idx)
     char path[800];
     snprintf(path, sizeof(path), "%s/%s", g_dir, en->name);
     if (en->dir) {
-        navigate_to(path);
+        navigate_to_dir(path, +1);
         return;
     }
     if (is_audio_ext(en->name)) {
         open_audio_file(path);
     } else if (shelf_video_is_supported(path)) {
-        if (shelf_video_launch(path)) shelf_ui_show_toast("视频播放结束");
-        else shelf_ui_show_toast("无法启动视频播放器");
+        if (shelf_video_launch(path)) shelf_svc_toast("视频播放结束");
+        else shelf_svc_toast("无法启动视频播放器");
     } else if (shelf_image_ext_supported(en->name)) {
         const char ** vpaths = (const char **) calloc(160, sizeof(const char *));
         char (*vbufs)[800] = (char (*)[800]) calloc(160, 800);
@@ -374,7 +379,7 @@ static void open_entry_by_index(int idx)
         free(vbufs);
         free(vpaths);
     } else {
-        shelf_ui_show_toast("此文件类型暂不支持打开");
+        shelf_svc_toast("此文件类型暂不支持打开");
     }
 }
 
@@ -392,11 +397,11 @@ static void modal_confirm_cb(lv_event_t * e)
     lv_event_stop_bubbling(e);
     if (g_modal_mode == 'd') {
         if (unlink(g_modal_path) == 0) {
-            shelf_ui_show_toast("已删除");
+            shelf_svc_toast("已删除");
         } else if (rmdir(g_modal_path) == 0) {
-            shelf_ui_show_toast("已删除文件夹");
+            shelf_svc_toast("已删除文件夹");
         } else {
-            shelf_ui_show_toast("无法删除（文件夹可能不为空）");
+            shelf_svc_toast("无法删除（文件夹可能不为空）");
         }
         close_modal();
         refresh_dir();
@@ -405,12 +410,12 @@ static void modal_confirm_cb(lv_event_t * e)
 
     const char * name = g_modal_input ? lv_textarea_get_text(g_modal_input) : "";
     if (!name || !name[0]) {
-        shelf_ui_show_toast("请输入名称");
+        shelf_svc_toast("请输入名称");
         return;
     }
     if (strchr(name, '/') || strchr(name, '\\') ||
         strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        shelf_ui_show_toast("名称无效，不能包含 / 或 \\");
+        shelf_svc_toast("名称无效，不能包含 / 或 \\");
         return;
     }
 
@@ -418,9 +423,9 @@ static void modal_confirm_cb(lv_event_t * e)
     if (g_modal_mode == 'n') {
         snprintf(target, sizeof(target), "%s/%s", g_dir, name);
         if (mkdir(target, 0755) == 0) {
-            shelf_ui_show_toast("已新建文件夹");
+            shelf_svc_toast("已新建文件夹");
         } else {
-            shelf_ui_show_toast(errno == EEXIST ? "文件夹已存在" : "新建文件夹失败");
+            shelf_svc_toast(errno == EEXIST ? "文件夹已存在" : "新建文件夹失败");
             return;
         }
     } else if (g_modal_mode == 'r') {
@@ -431,9 +436,9 @@ static void modal_confirm_cb(lv_event_t * e)
             *slash = '\0';
             snprintf(target, sizeof(target), "%s/%s", parent_path, name);
             if (rename(g_modal_path, target) == 0) {
-                shelf_ui_show_toast("已重命名");
+                shelf_svc_toast("已重命名");
             } else {
-                shelf_ui_show_toast(errno == EEXIST ? "目标名称已存在" : "重命名失败");
+                shelf_svc_toast(errno == EEXIST ? "目标名称已存在" : "重命名失败");
                 return;
             }
         }
@@ -611,8 +616,8 @@ static void sync_visible_rows(void)
         return;
     }
     int32_t sy = lv_obj_get_scroll_y(g_list);
-    if (sy < 0) sy = 0;
-    int first = (int) (sy / FILE_ROW_H);
+    int32_t content_sy = (sy > FILE_LIST_Y) ? (sy - FILE_LIST_Y) : 0;
+    int first = (int) (content_sy / FILE_ROW_H);
     int max_first = g_entry_count > FILE_POOL_SLOTS ? (g_entry_count - FILE_POOL_SLOTS) : 0;
     if (first > max_first) first = max_first;
 
@@ -629,7 +634,27 @@ static void list_scroll_cb(lv_event_t * e)
     sync_visible_rows();
 }
 
-static void refresh_dir(void)
+static void files_collapse_cb(shelf_collapsible_header_t * ctrl,
+                              int32_t progress_1000, bool pinned, void * ud)
+{
+    (void) ctrl;
+    (void) pinned;
+    (void) ud;
+    if (g_crumb_bar && lv_obj_is_valid(g_crumb_bar)) {
+        int32_t cw = SHELF_CONTENT_W - (56 * progress_1000) / 1000;
+        if (lv_obj_get_width(g_crumb_bar) != cw) {
+            lv_obj_set_width(g_crumb_bar, cw);
+        }
+    }
+    if (g_new_folder_btn && lv_obj_is_valid(g_new_folder_btn)) {
+        int32_t ny = (SHELF_HDR_LARGE_TITLE_Y + 4) - (44 * progress_1000) / 1000;
+        if (lv_obj_get_y(g_new_folder_btn) != ny) {
+            lv_obj_set_y(g_new_folder_btn, ny);
+        }
+    }
+}
+
+static void refresh_dir_ex(int nav_dir)
 {
     if (!g_list || !g_card) return;
     shelf_ime_hide();
@@ -640,7 +665,7 @@ static void refresh_dir(void)
     DIR * d = opendir(g_dir);
     if (!d) {
         set_status("无法读取目录");
-        shelf_ui_show_toast("无法读取目录");
+        shelf_svc_toast("无法读取目录");
         rebuild_breadcrumbs();
         lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
         if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
@@ -671,7 +696,7 @@ static void refresh_dir(void)
         qsort(g_entries, (size_t) g_entry_count, sizeof(g_entries[0]), entry_cmp);
 
     rebuild_breadcrumbs();
-    lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
+    shelf_ui_collapsible_reset(&g_collapsible, false);
 
     for (int s = 0; s < FILE_POOL_SLOTS; s++) g_pool[s].entry_idx = -1;
 
@@ -681,6 +706,9 @@ static void refresh_dir(void)
         lv_obj_remove_flag(g_card, LV_OBJ_FLAG_HIDDEN);
         if (g_empty) lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
         sync_visible_rows();
+        if (nav_dir != 0) {
+            shelf_anim_page_slide(g_card, nav_dir, nav_dir > 0 ? 140 : 110);
+        }
         char sub[64];
         if (g_dir_truncated) {
             snprintf(sub, sizeof(sub), "仅显示前 %d 项", FILE_MAX_ENTRIES);
@@ -690,7 +718,12 @@ static void refresh_dir(void)
         set_status(sub);
     } else {
         lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
-        if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+        if (g_empty) {
+            lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
+            if (nav_dir != 0) {
+                shelf_anim_page_slide(g_empty, nav_dir, nav_dir > 0 ? 140 : 110);
+            }
+        }
         sync_visible_rows();
         set_status("0 个项目");
     }
@@ -725,11 +758,13 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     g_parent = parent;
     g_subtitle = NULL;
     g_crumb_bar = NULL;
+    g_new_folder_btn = NULL;
     g_list = NULL;
     g_card = NULL;
     g_empty = NULL;
     g_modal = NULL;
     g_modal_input = NULL;
+    memset(&g_collapsible, 0, sizeof(g_collapsible));
     g_entry_count = 0;
     g_action_idx = -1;
     free(g_entries);
@@ -744,36 +779,12 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     }
     snprintf(g_dir, sizeof(g_dir), "%s", g_root);
 
-    /* Large header + visible 48x48 tonal New Folder icon button */
-    shelf_header_t hdr = shelf_ui_header_large(parent, "文件", "存储卡",
-                                               NULL, NULL, NULL, NULL);
-    g_subtitle = hdr.subtitle;
-    shelf_ui_button(parent,
-                    SHELF_W - SHELF_MARGIN_X - SHELF_TOUCH_MIN,
-                    SHELF_HDR_LARGE_TITLE_Y + 4,
-                    SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
-                    SHELF_BTN_TONAL, "create_new_folder", NULL,
-                    new_folder_cb, NULL);
-
-    /* Interactive horizontal breadcrumb capsule bar (44px tall) */
-    g_crumb_bar = lv_obj_create(parent);
-    lv_obj_remove_style_all(g_crumb_bar);
-    lv_obj_set_pos(g_crumb_bar, SHELF_MARGIN_X, 136);
-    lv_obj_set_size(g_crumb_bar, SHELF_CONTENT_W, 44);
-    lv_obj_add_flag(g_crumb_bar, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(g_crumb_bar, LV_DIR_HOR);
-    lv_obj_set_scrollbar_mode(g_crumb_bar, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_clear_flag(g_crumb_bar, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_flex_flow(g_crumb_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(g_crumb_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(g_crumb_bar, 6, 0);
-
-    /* Vertical scroll list containing Porcelain grouped card + pooled rows */
-    g_list = shelf_ui_scroll_col(parent, 0, FILE_LIST_Y, SHELF_W, FILE_LIST_H);
+    /* Full-height vertical scroll list behind collapsible header & floating chrome */
+    g_list = shelf_ui_scroll_col(parent, 0, 0, SHELF_W, SHELF_HOME_SAFE_Y);
     lv_obj_set_style_pad_bottom(g_list, 20, 0);
     lv_obj_add_event_cb(g_list, list_scroll_cb, LV_EVENT_SCROLL, NULL);
 
-    g_card = shelf_ui_card_group(g_list, 0, FILE_ROW_H);
+    g_card = shelf_ui_card_group(g_list, FILE_LIST_Y, FILE_ROW_H);
 
     for (int s = 0; s < FILE_POOL_SLOTS; s++) {
         lv_obj_t * row = shelf_ui_box(g_card, 0, 0, SHELF_CONTENT_W, FILE_ROW_H);
@@ -819,12 +830,52 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
         g_pool[s].entry_idx = -1;
     }
 
+    /* Large header + visible 48x48 tonal New Folder icon button */
+    shelf_header_t hdr = shelf_ui_header_large(parent, "文件", "存储卡",
+                                               NULL, NULL, NULL, NULL);
+    g_subtitle = hdr.subtitle;
+
+    /* Interactive horizontal breadcrumb capsule bar (44px tall) */
+    g_crumb_bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(g_crumb_bar);
+    lv_obj_set_pos(g_crumb_bar, SHELF_MARGIN_X, 136);
+    lv_obj_set_size(g_crumb_bar, SHELF_CONTENT_W, 44);
+    lv_obj_add_flag(g_crumb_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(g_crumb_bar, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(g_crumb_bar, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(g_crumb_bar, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_flex_flow(g_crumb_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(g_crumb_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(g_crumb_bar, 6, 0);
+
+    shelf_collapsible_cfg_t ccfg = {
+        .parent = parent,
+        .scroll = g_list,
+        .header = hdr.box,
+        .floating_bar = g_crumb_bar,
+        .collapse_px = 124,
+        .pinned_apron_h = 68,
+        .dark = false,
+        .use_pinned_rim = false,
+        .tap_top_to_scroll = true,
+        .on_change = files_collapse_cb,
+    };
+    shelf_ui_collapsible_init(&g_collapsible, &ccfg);
+
+    g_new_folder_btn = shelf_ui_button(parent,
+                                       SHELF_W - SHELF_MARGIN_X - SHELF_TOUCH_MIN,
+                                       SHELF_HDR_LARGE_TITLE_Y + 4,
+                                       SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
+                                       SHELF_BTN_TONAL, "create_new_folder", NULL,
+                                       new_folder_cb, NULL);
+    lv_obj_move_foreground(g_new_folder_btn);
+
     g_empty = shelf_ui_empty_state(parent, 270, "folder", "此文件夹为空",
                                    "点击右上角按钮可新建文件夹");
     lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
 
     shelf_gallery_set_change_cb(viewer_changed_cb, NULL);
-    shelf_ui_register_back_handler(files_back_handler);
+    shelf_svc_set_back_handler(files_back_handler);
 
     shelf_otg_state_t ost;
     shelf_otg_get_state(&ost);
@@ -852,17 +903,21 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
-    shelf_ui_register_back_handler(NULL);
+    shelf_svc_set_back_handler(NULL);
     shelf_gallery_set_change_cb(NULL, NULL);
     shelf_gallery_close_viewer();
+    if (g_card) shelf_anim_cancel(g_card);
+    if (g_empty) shelf_anim_cancel(g_empty);
     close_modal();
     shelf_ime_hide();
     free(g_entries);
     g_entries = NULL;
     memset(g_pool, 0, sizeof(g_pool));
+    memset(&g_collapsible, 0, sizeof(g_collapsible));
     g_parent = NULL;
     g_subtitle = NULL;
     g_crumb_bar = NULL;
+    g_new_folder_btn = NULL;
     g_list = NULL;
     g_card = NULL;
     g_empty = NULL;

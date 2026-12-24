@@ -17,6 +17,13 @@ void shelf_music_ui_preview_wps(void);
 void shelf_music_ui_preview_wps_lyrics(void);
 void shelf_music_ui_preview_wps_layout(int layout);
 void shelf_music_ui_preview_queue(void);
+
+/* v3 interaction & flagship preview hooks */
+void shelf_music_ui_preview_browse_scroll(int y);
+void shelf_music_ui_preview_hero_peek(int dx);
+void shelf_music_ui_preview_mini_peek(int dx);
+void shelf_music_ui_preview_wps_peek(int dx);
+void shelf_music_ui_preview_artist_detail(int artist_idx);
 #endif
 
 #endif

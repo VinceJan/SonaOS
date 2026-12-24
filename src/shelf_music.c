@@ -216,10 +216,10 @@ static void write_list(daemon_t * d)
         single_line(artist);
         single_line(album);
         single_line(album_artist);
-        fprintf(f, "%s\t%s\t%s\t%s\t%llu\t%s\t%d\t%s\t%d\n",
+        fprintf(f, "%s\t%s\t%s\t%s\t%llu\t%s\t%d\t%s\t%d\t%d\n",
                 path, title, artist, album,
                 (unsigned long long) t->tags.duration_ms, t->format, t->tags.track,
-                album_artist, t->tags.disc);
+                album_artist, t->tags.disc, t->tags.year);
     }
     fclose(f);
     rename(SHELFD_LIST ".tmp", SHELFD_LIST);
@@ -250,6 +250,8 @@ static const char * sleep_mode_name(int mode)
     return "off";
 }
 
+static int peek_step_locked(const daemon_t * d, int delta);
+
 static void write_state(daemon_t * d)
 {
     int state, track, total, scanning, scan_found, mode, rgain, queue, qpos;
@@ -259,6 +261,9 @@ static void write_state(daemon_t * d)
     uint64_t pos, duration;
     char title[256], error[256];
     char path[SHELF_PATH_LEN], artist[SHELF_ARTIST_LEN], album[SHELF_ALBUM_LEN];
+    int prev_track = -1, next_track = -1;
+    char prev_title[256], prev_artist[SHELF_ARTIST_LEN];
+    char next_title[256], next_artist[SHELF_ARTIST_LEN];
     int track_no = 0;
     char * title_copy = title;
     char * error_copy = error;
@@ -284,12 +289,34 @@ static void write_state(daemon_t * d)
     path[0] = '\0';
     artist[0] = '\0';
     album[0] = '\0';
+    prev_title[0] = '\0';
+    prev_artist[0] = '\0';
+    next_title[0] = '\0';
+    next_artist[0] = '\0';
     if (d->tracks && track >= 0 && track < total) {
         shelf_track_t * tr = &d->tracks[track];
         snprintf(path, sizeof(path), "%s", tr->path);
         snprintf(artist, sizeof(artist), "%s", tr->tags.artist);
         snprintf(album, sizeof(album), "%s", tr->tags.album);
         track_no = tr->tags.track;
+    }
+    prev_track = peek_step_locked(d, -1);
+    next_track = peek_step_locked(d, +1);
+    if (d->tracks && prev_track >= 0 && prev_track < total) {
+        const shelf_track_t * pt = &d->tracks[prev_track];
+        if (pt->tags.title[0]) snprintf(prev_title, sizeof(prev_title), "%s", pt->tags.title);
+        else shelf_audio_track_title(pt->path, prev_title, sizeof(prev_title));
+        snprintf(prev_artist, sizeof(prev_artist), "%s", pt->tags.artist);
+    } else {
+        prev_track = -1;
+    }
+    if (d->tracks && next_track >= 0 && next_track < total) {
+        const shelf_track_t * nt = &d->tracks[next_track];
+        if (nt->tags.title[0]) snprintf(next_title, sizeof(next_title), "%s", nt->tags.title);
+        else shelf_audio_track_title(nt->path, next_title, sizeof(next_title));
+        snprintf(next_artist, sizeof(next_artist), "%s", nt->tags.artist);
+    } else {
+        next_track = -1;
     }
     pthread_mutex_unlock(&d->lock);
 
@@ -308,6 +335,10 @@ static void write_state(daemon_t * d)
     single_line(path);
     single_line(artist);
     single_line(album);
+    single_line(prev_title);
+    single_line(prev_artist);
+    single_line(next_title);
+    single_line(next_artist);
     const char * st = state == SHELF_AUDIO_PLAYING ? "playing" :
                       state == SHELF_AUDIO_PAUSED ? "paused" : "stopped";
 
@@ -334,6 +365,12 @@ static void write_state(daemon_t * d)
     fprintf(f, "sleep_rem=%d\n", sleep_rem);
     fprintf(f, "sleep_shutdown=%d\n", sleep_shutdown ? 1 : 0);
     fprintf(f, "sleep_fired=%u\n", (unsigned) sleep_fired);
+    fprintf(f, "prev_track=%d\n", prev_track);
+    fprintf(f, "prev_title=%s\n", prev_title);
+    fprintf(f, "prev_artist=%s\n", prev_artist);
+    fprintf(f, "next_track=%d\n", next_track);
+    fprintf(f, "next_title=%s\n", next_title);
+    fprintf(f, "next_artist=%s\n", next_artist);
     fclose(f);
     rename(SHELFD_STATE ".tmp", SHELFD_STATE);
 }
@@ -483,6 +520,45 @@ static int natural_next(daemon_t * d, int index)
     if (index + 1 < d->total) return index + 1;
     if (d->mode == MODE_SEQUENTIAL) return -1;
     return 0;
+}
+
+/* Non-mutating preview of manual_step(d, delta); returns -1 if unavailable.
+ * Caller holds d->lock. */
+static int peek_step_locked(const daemon_t * d, int delta)
+{
+    if (!d || !d->tracks) return -1;
+    int avail = (d->queue_count > 0 && d->queue) ? d->queue_count : d->total;
+    if (avail <= 1) return -1;
+
+    if (d->queue_count > 0 && d->queue) {
+        int pos = d->qpos;
+        if (pos < 0 || pos >= d->queue_count) pos = 0;
+        int np = (pos + delta) % d->queue_count;
+        if (np < 0) np += d->queue_count;
+        int idx = d->queue[np];
+        return (idx >= 0 && idx < d->total) ? idx : -1;
+    }
+
+    if (d->total <= 1) return -1;
+    if (d->mode == MODE_SHUFFLE && d->shuffle_order) {
+        int sp = d->shuffle_pos;
+        if (sp < 0 || sp >= d->total || d->shuffle_order[sp] != d->track) {
+            sp = -1;
+            for (int i = 0; i < d->total; i++) {
+                if (d->shuffle_order[i] == d->track) { sp = i; break; }
+            }
+            if (sp < 0) sp = 0;
+        }
+        int np = (sp + delta) % d->total;
+        if (np < 0) np += d->total;
+        int idx = d->shuffle_order[np];
+        return (idx >= 0 && idx < d->total) ? idx : -1;
+    }
+
+    int base = (d->track >= 0 && d->track < d->total) ? d->track : 0;
+    int np = (base + delta) % d->total;
+    if (np < 0) np += d->total;
+    return np;
 }
 
 /* Manual next/prev step; repeat_one behaves like repeat_all here.

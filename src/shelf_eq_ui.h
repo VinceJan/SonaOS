@@ -5,5 +5,8 @@
 
 void shelf_eq_ui_build_panel(lv_obj_t * parent);
 void shelf_eq_ui_reset(void);
+#ifdef HOST_PREVIEW
+void shelf_eq_ui_preview_drag_band(int band_idx);
+#endif
 
 #endif

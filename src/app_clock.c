@@ -2,6 +2,7 @@
 #include "shelf_app_api.h"
 #include "shelf_clock.h"
 #include "shelf_notify.h"
+#include "shelf_services.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -17,8 +18,6 @@
 #define SW_MAX_LAPS   30
 #define TMR_PRESETS   6
 
-extern void shelf_ui_show_toast(const char * msg);
-extern void shelf_ui_register_back_handler(bool (*fn)(void));
 void shelf_clock_bg_tick(void);
 
 static const char * const k_tab_names[4] = { "时钟", "闹钟", "秒表", "计时" };
@@ -92,7 +91,8 @@ static int g_tmr_preset_idx = 2;
 static bool g_tmr_running;
 static bool g_tmr_done;
 
-static void show_tab(int tab);
+static void show_tab_ex(int tab, bool animate);
+static void clock_bg_tick(void);
 
 static uint64_t mono_ms(void)
 {
@@ -319,7 +319,7 @@ static void alarm_add_confirm_cb(lv_event_t * e)
     int minute = g_alarm_min_roller ? (int) lv_roller_get_selected(g_alarm_min_roller) : 0;
     shelf_clock_alarm_add(hour, minute);
     alarm_close_modal();
-    show_tab(TAB_ALARM);
+    show_tab_ex(TAB_ALARM, false);
 }
 
 static void alarm_add_btn_cb(lv_event_t * e)
@@ -424,7 +424,7 @@ static void alarm_del_confirm_cb(lv_event_t * e)
     alarm_close_modal();
     if (idx >= 0) {
         shelf_clock_alarm_remove(idx);
-        show_tab(TAB_ALARM);
+        show_tab_ex(TAB_ALARM, false);
     }
 }
 
@@ -496,6 +496,7 @@ static void build_alarm_tab(void)
     lv_obj_t * fab = shelf_ui_box(g_content, SHELF_CONTENT_W - 56, 500, 56, 56);
     lv_obj_add_style(fab, &g_shelf_styles.btn_filled, 0);
     lv_obj_add_style(fab, &g_shelf_styles.pressed_primary, LV_STATE_PRESSED);
+    shelf_ui_add_tactile(fab, SHELF_TACTILE_NUDGE);
     lv_obj_set_style_radius(fab, 18, 0);
     lv_obj_add_flag(fab, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(fab, LV_OBJ_FLAG_GESTURE_BUBBLE);
@@ -511,7 +512,7 @@ static uint64_t sw_elapsed(void)
     return g_sw_accum + (g_sw_running ? mono_ms() - g_sw_started : 0);
 }
 
-static void sw_rebuild_laps(void)
+static void sw_rebuild_laps(bool animate_newest)
 {
     if (!g_sw_laps) return;
     lv_obj_clean(g_sw_laps);
@@ -546,6 +547,17 @@ static void sw_rebuild_laps(void)
         lv_obj_set_width(l3, 140);
         lv_obj_set_style_text_align(l3, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_pos(l3, SHELF_CONTENT_W - 158, 15);
+
+        if (animate_newest) {
+            if (row == 0) {
+                shelf_anim_translate_y(card, -28, 0, SHELF_ANIM_SLIDE_MS,
+                                       SHELF_CURVE_EASE_OUT, NULL);
+                shelf_anim_opa(card, LV_OPA_TRANSP, LV_OPA_COVER, SHELF_ANIM_SLIDE_MS, NULL);
+            } else {
+                shelf_anim_translate_y(card, -62, 0, SHELF_ANIM_SLIDE_MS,
+                                       SHELF_CURVE_EASE_OUT, NULL);
+            }
+        }
     }
 }
 
@@ -598,13 +610,13 @@ static void sw_aux_cb(lv_event_t * e)
             g_sw_totals_ms[g_sw_lap_count] = total;
             g_sw_lap_count++;
         }
-        sw_rebuild_laps();
+        sw_rebuild_laps(true);
     } else {
         g_sw_running = false;
         g_sw_accum = 0;
         g_sw_lap_start = 0;
         g_sw_lap_count = 0;
-        sw_rebuild_laps();
+        sw_rebuild_laps(false);
     }
     sw_refresh_ui();
 }
@@ -640,7 +652,7 @@ static void build_stopwatch_tab(void)
     lv_obj_set_style_text_align(g_sw_empty, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(g_sw_empty, LV_ALIGN_TOP_MID, 0, 360);
 
-    sw_rebuild_laps();
+    sw_rebuild_laps(false);
     sw_refresh_ui();
 }
 
@@ -723,11 +735,12 @@ static void tmr_tick_update(void)
         g_tmr_remaining_ms = 0;
         g_tmr_running = false;
         g_tmr_done = true;
+        shelf_svc_unregister_bg_tick(clock_bg_tick);
         char body[64];
         snprintf(body, sizeof(body), "%llu 分钟倒计时已结束",
                  (unsigned long long) (g_tmr_duration_ms / 60000ull));
         shelf_notify_post("clock", "timer_done", "计时器", body, 1);
-        shelf_ui_show_toast(body);
+        shelf_svc_toast(body);
     } else {
         g_tmr_remaining_ms = g_tmr_end_ms - now;
     }
@@ -736,8 +749,12 @@ static void tmr_tick_update(void)
     }
 }
 
-/* Called periodically by shelf_ui.c even when the Clock app is closed, so
- * running countdown timers complete reliably in the background. */
+static void clock_bg_tick(void)
+{
+    tmr_tick_update();
+}
+
+/* Compatibility shim while shelf_ui.c migrates to shelf_svc_run_bg_ticks(). */
 void shelf_clock_bg_tick(void)
 {
     tmr_tick_update();
@@ -747,13 +764,36 @@ static void tmr_preset_cb(lv_event_t * e)
 {
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= TMR_PRESETS) return;
+    uint64_t prev_ms = g_tmr_duration_ms;
+    int32_t cur_arc = g_tmr_arc ? lv_arc_get_value(g_tmr_arc) : 1000;
+
     g_tmr_preset_idx = idx;
     g_tmr_duration_ms = k_tmr_preset_ms[idx];
     g_tmr_remaining_ms = g_tmr_duration_ms;
     g_tmr_running = false;
     g_tmr_done = false;
+    shelf_svc_unregister_bg_tick(clock_bg_tick);
+
     for (int i = 0; i < TMR_PRESETS; i++) {
         shelf_ui_chip_set_selected(g_tmr_chips[i], i == idx);
+    }
+
+    if (g_tmr_arc) {
+        int32_t from = cur_arc;
+        if (from >= 980) {
+            uint64_t denom = prev_ms > g_tmr_duration_ms ? prev_ms : g_tmr_duration_ms;
+            if (denom == 0) denom = 1;
+            if (prev_ms == g_tmr_duration_ms) {
+                from = 360;
+            } else {
+                from = (int32_t) ((prev_ms * 1000ull) / denom);
+                if (from < 200) from = 200;
+                if (from > 820) from = 820;
+            }
+            lv_arc_set_value(g_tmr_arc, from);
+        }
+        shelf_anim_arc_to(g_tmr_arc, 1000, 240);
+        g_tmr_last_permille = 1000;
     }
     tmr_refresh_ui();
 }
@@ -761,9 +801,11 @@ static void tmr_preset_cb(lv_event_t * e)
 static void tmr_main_cb(lv_event_t * e)
 {
     (void) e;
+    if (g_tmr_arc) shelf_anim_cancel(g_tmr_arc);
     if (g_tmr_running) {
         tmr_tick_update();
         g_tmr_running = false;
+        shelf_svc_unregister_bg_tick(clock_bg_tick);
     } else {
         if (g_tmr_done || g_tmr_remaining_ms == 0) {
             g_tmr_remaining_ms = g_tmr_duration_ms;
@@ -771,6 +813,7 @@ static void tmr_main_cb(lv_event_t * e)
         }
         g_tmr_end_ms = mono_ms() + g_tmr_remaining_ms;
         g_tmr_running = true;
+        shelf_svc_register_bg_tick(clock_bg_tick);
     }
     tmr_refresh_ui();
 }
@@ -781,6 +824,11 @@ static void tmr_reset_cb(lv_event_t * e)
     g_tmr_running = false;
     g_tmr_done = false;
     g_tmr_remaining_ms = g_tmr_duration_ms;
+    shelf_svc_unregister_bg_tick(clock_bg_tick);
+    if (g_tmr_arc && lv_arc_get_value(g_tmr_arc) < 1000) {
+        shelf_anim_arc_to(g_tmr_arc, 1000, 240);
+        g_tmr_last_permille = 1000;
+    }
     tmr_refresh_ui();
 }
 
@@ -852,6 +900,7 @@ static void build_timer_tab(void)
 
 static void clear_tab_ptrs(void)
 {
+    if (g_tmr_arc) shelf_anim_cancel(g_tmr_arc);
     g_time_label = NULL;
     g_sec_label = NULL;
     g_date_label = NULL;
@@ -884,28 +933,35 @@ static void clear_tab_ptrs(void)
     memset(g_tmr_chips, 0, sizeof(g_tmr_chips));
 }
 
-static void show_tab(int tab)
+static void show_tab_ex(int tab, bool animate)
 {
     alarm_close_modal();
     if (tab < 0 || tab > TAB_TIMER) tab = TAB_CLOCK;
+    int prev_tab = g_tab;
+    int dir = (tab > prev_tab) ? +1 : (tab < prev_tab) ? -1 : 0;
     g_tab = tab;
     if (!g_content) return;
 
+    shelf_anim_cancel(g_content);
     lv_obj_clean(g_content);
     clear_tab_ptrs();
-    shelf_ui_seg_tabs_set_active(&g_tabs, tab, true);
+    shelf_ui_seg_tabs_set_active(&g_tabs, tab, animate);
 
     if (tab == TAB_CLOCK) build_clock_tab();
     else if (tab == TAB_ALARM) build_alarm_tab();
     else if (tab == TAB_STOPWATCH) build_stopwatch_tab();
     else build_timer_tab();
+
+    if (animate && dir != 0) {
+        shelf_anim_page_slide(g_content, dir, 120);
+    }
 }
 
 static void tab_cb(lv_event_t * e)
 {
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx == g_tab) return;
-    show_tab(idx);
+    show_tab_ex(idx, true);
 }
 
 static void timer_cb(lv_timer_t * timer)
@@ -936,7 +992,10 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     g_tab = TAB_CLOCK;
     clear_tab_ptrs();
     shelf_clock_init();
-    shelf_ui_register_back_handler(clock_back_handler);
+    shelf_svc_set_back_handler(clock_back_handler);
+    if (g_tmr_running) {
+        shelf_svc_register_bg_tick(clock_bg_tick);
+    }
 
     shelf_ui_apply_page(parent, false);
     shelf_ui_header_large(parent, "时钟", NULL, NULL, NULL, NULL, NULL);
@@ -947,7 +1006,7 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     /* Content container aligned to SHELF_CONTENT_W (440px), clears y=754 home bar */
     g_content = shelf_ui_box(parent, SHELF_MARGIN_X, 182,
                              SHELF_CONTENT_W, SHELF_HOME_SAFE_Y - 182);
-    show_tab(TAB_CLOCK);
+    show_tab_ex(TAB_CLOCK, false);
     g_timer = lv_timer_create(timer_cb, 50, NULL);
 }
 
@@ -958,8 +1017,9 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
-    shelf_ui_register_back_handler(NULL);
+    shelf_svc_set_back_handler(NULL);
     alarm_close_modal();
+    if (g_content) shelf_anim_cancel(g_content);
     if (g_timer) {
         lv_timer_delete(g_timer);
         g_timer = NULL;

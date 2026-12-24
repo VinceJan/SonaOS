@@ -65,10 +65,14 @@ uint32_t shelf_color_for_id(const char * id);
 /* UI. */
 void shelf_ui_init(lv_display_t * disp);
 void shelf_ui_open_app_index(int index);
+void shelf_ui_close_app(void);
 void shelf_ui_screen_off(void);
 void shelf_ui_register_back_handler(bool (*fn)(void));
 void shelf_ui_open_settings_page(const char * page_id);
 void shelf_ui_show_toast(const char * msg);
+
+/* Interactive top-edge Control Center pull-down hook (called from pointer indev). */
+bool shelf_drawer_edge_touch_cb(lv_event_code_t code, lv_point_t pt);
 
 /* Logging (stderr is redirected to shelf.log on the device). */
 void shelf_log(const char * fmt, ...);
@@ -76,6 +80,12 @@ void shelf_log(const char * fmt, ...);
 #ifdef HOST_PREVIEW
 void shelf_preview_show_page(int page);
 void shelf_preview_open_app(const char * id);
+void shelf_ui_preview_volume_hud(int vol_pct, bool muted, int max_cap);
+void shelf_drawer_preview_set_drag(int dy);
+void shelf_drawer_preview_peek(int dx);
+void shelf_notify_preview_swipe(int index, int dx);
+void shelf_lockscreen_preview_peek(int dx);
+void shelf_lockscreen_preview_drag(int dy);
 #endif
 
 #endif
