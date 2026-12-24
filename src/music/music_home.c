@@ -33,10 +33,13 @@ static void load_recent(void)
     FILE * f = fopen(path, "r");
     if (!f) return;
     char line[SHELF_AUDIO_PATH_LEN + 2];
-    for (int i = 0; i < MUSIC_HOME_ITEMS && fgets(line, sizeof(line), f); i++) {
+    int i = 0;
+    while (i < MUSIC_HOME_ITEMS && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
-        if (strlen(line) >= sizeof(g_music.recent[i])) break;
-        strcpy(g_music.recent[i], line);
+        if (!line[0]) continue;
+        if (strlen(line) >= sizeof(g_music.recent[i])) continue;
+        snprintf(g_music.recent[i], sizeof(g_music.recent[i]), "%s", line);
+        i++;
     }
     fclose(f);
 }
@@ -181,8 +184,11 @@ static void home_album_cb(lv_event_t * e)
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_music.home_album_count) return;
     if (g_music.home_album_is_recent[idx]) {
-        shelf_audio_command("play %d", g_music.album_tracks[idx]);
-        shelf_svc_invalidate_states();
+        if (g_music.tracks && g_music.album_tracks[idx] >= 0 &&
+            g_music.album_tracks[idx] < g_music.track_count) {
+            shelf_audio_command("play %d", g_music.album_tracks[idx]);
+            shelf_svc_invalidate_states();
+        }
         return;
     }
     music_browse_open_album(g_music.home_album_names[idx], g_music.home_album_artists[idx]);

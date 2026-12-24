@@ -493,6 +493,7 @@ static void try_load_list(void)
     shelf_audio_track_t * tracks = NULL;
     int count = 0;
     shelf_audio_read_list(&tracks, &count);
+    music_cover_lru_cancel_pending();
     if (count <= 0) {
         shelf_audio_free_list(tracks, count);
         shelf_audio_free_list(g_music.tracks, g_music.track_count);
@@ -636,7 +637,6 @@ void shelf_music_ui_reset(void)
     g_music.mini_last_track = -2;
     g_music.mini_last_playing = -1;
     g_music.mini_last_pw = -1;
-    g_music.browse.folder = -1;
     g_music.browse.last_sy = -1;
     g_music.wps_last_hires = -1;
     g_music.wps_last_pw = -1;
@@ -674,8 +674,8 @@ void shelf_music_ui_update(void)
             char msg[64];
             snprintf(msg, sizeof(msg), "曲库已更新 · 共 %d 首", g_music.track_count);
             shelf_svc_toast(msg);
-        } else if (!st.scanning && st.total > 0 && st.total != g_music.loaded_total &&
-                   g_music.list_state == 3) {
+        } else if (!st.scanning && st.total != g_music.loaded_total &&
+                   (g_music.list_state == 2 || g_music.list_state == 3)) {
             g_music.list_state = 0;
             try_load_list();
         }
@@ -706,7 +706,7 @@ void shelf_music_ui_update(void)
         st.track < g_music.track_count && g_music.tracks) {
         cur_path = g_music.tracks[st.track].path;
     }
-    if (cur_path) music_lyrics_load_for(cur_path, st.title);
+    music_lyrics_load_for(cur_path, st.title);
     music_cover_update(cur_path);
 
     bool have_track = (cur_path != NULL);
@@ -725,7 +725,9 @@ void shelf_music_ui_update(void)
     if (want_highlight != g_music.highlight) {
         g_music.highlight = want_highlight;
         if (g_music.browse.tab != MUSIC_NAV_MUSIC && g_music.home_page &&
-            !lv_obj_has_flag(g_music.home_page, LV_OBJ_FLAG_HIDDEN)) {
+            g_music.browse.page &&
+            !lv_obj_has_flag(g_music.home_page, LV_OBJ_FLAG_HIDDEN) &&
+            !lv_obj_has_flag(g_music.browse.page, LV_OBJ_FLAG_HIDDEN)) {
             music_browse_render(true);
         }
     }

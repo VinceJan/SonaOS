@@ -109,6 +109,11 @@ static void volume_changed_cb(lv_event_t * e)
     (void) e;
     if (!g_volume_slider || !g_volume_value) return;
     int v = (int) lv_slider_get_value(g_volume_slider);
+    int cap = g_max_vol_slider ? (int) lv_slider_get_value(g_max_vol_slider) : 100;
+    if (cap >= 50 && cap < 100 && v > cap) {
+        v = cap;
+        lv_slider_set_value(g_volume_slider, v, LV_ANIM_OFF);
+    }
     char text[16];
     snprintf(text, sizeof(text), "%d%%", v);
     lv_label_set_text(g_volume_value, text);

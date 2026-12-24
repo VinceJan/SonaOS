@@ -317,14 +317,22 @@ static void alarm_add_confirm_cb(lv_event_t * e)
     lv_event_stop_bubbling(e);
     int hour = g_alarm_hour_roller ? (int) lv_roller_get_selected(g_alarm_hour_roller) : 0;
     int minute = g_alarm_min_roller ? (int) lv_roller_get_selected(g_alarm_min_roller) : 0;
-    shelf_clock_alarm_add(hour, minute);
+    bool added = shelf_clock_alarm_add(hour, minute);
     alarm_close_modal();
+    if (!added) {
+        shelf_svc_toast("最多添加 8 个闹钟");
+        return;
+    }
     show_tab_ex(TAB_ALARM, false);
 }
 
 static void alarm_add_btn_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (shelf_clock_alarm_count() >= SHELF_CLOCK_MAX_ALARMS) {
+        shelf_svc_toast("最多添加 8 个闹钟");
+        return;
+    }
     alarm_close_modal();
 
     g_modal = shelf_ui_box(g_parent, 0, 0, SHELF_W, SHELF_H);
@@ -602,14 +610,17 @@ static void sw_aux_cb(lv_event_t * e)
 {
     (void) e;
     if (g_sw_running) {
+        if (g_sw_lap_count >= SW_MAX_LAPS) {
+            shelf_svc_toast("最多记录 30 次计次");
+            return;
+        }
         uint64_t total = sw_elapsed();
         uint64_t lap = total - g_sw_lap_start;
         g_sw_lap_start = total;
-        if (g_sw_lap_count < SW_MAX_LAPS) {
-            g_sw_laps_ms[g_sw_lap_count] = lap;
-            g_sw_totals_ms[g_sw_lap_count] = total;
-            g_sw_lap_count++;
-        }
+        g_sw_laps_ms[g_sw_lap_count] = lap;
+        g_sw_totals_ms[g_sw_lap_count] = total;
+        g_sw_lap_count++;
+        if (g_sw_laps) lv_obj_scroll_to_y(g_sw_laps, 0, LV_ANIM_OFF);
         sw_rebuild_laps(true);
     } else {
         g_sw_running = false;
@@ -943,8 +954,8 @@ static void show_tab_ex(int tab, bool animate)
     if (!g_content) return;
 
     shelf_anim_cancel(g_content);
-    lv_obj_clean(g_content);
     clear_tab_ptrs();
+    lv_obj_clean(g_content);
     shelf_ui_seg_tabs_set_active(&g_tabs, tab, animate);
 
     if (tab == TAB_CLOCK) build_clock_tab();

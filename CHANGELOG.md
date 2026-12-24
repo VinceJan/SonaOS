@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-24
+
+Comprehensive connectivity, audio/playback, and runtime reliability hardening release verified with **34/34 live dual-daemon E2E checks**, **9 unit test suites**, and **`bench 5`** (0 leaks, 0 idle flushes, `2.69 MB` `RssAnon`).
+
+### Fixed
+- **Wi-Fi, Bluetooth, USB OTG & USB DAC Connectivity (`stub/linuxrc.c`, `src/shelf_net.*`, `src/shelf_wifi.c`, `src/shelf_bt.c`, `src/shelf_bt_avrcp.*`, `src/shelf_otg.c`, `src/shelf_aout_tinyalsa.c`, `src/shelf_audiod.c`)**:
+  - **PID 1 & Radio Lifecycle**: Reap all reparented child daemons in `linuxrc` to eliminate zombie processes; bind `/run` ↔ `/var/run`, populate `/var/lib/dbus/machine-id`, filter zombie processes in `shelf_net.c`, serialize combo-chip radio ops with `shelf_net_radio_lock()`, close inherited FDs `>= 3` in spawned children, and extend AIC8800/CYWDHD firmware load timeouts (`20s`/`15s`).
+  - **Wi-Fi**: Dual `/var/run` & `/run` `wpa_supplicant` socket probing with `PING`/`PONG` liveness check and stale socket cleanup; full `udhcpc` DHCP lifecycle (restart on association/SSID change, periodic retry, IP cleanup on disconnect + `SIOCGIFADDR` fallback); fixed `parse_saved()` `[CURRENT]` detection, `ADD_NETWORK` parsing, passphrase validation (8–63 chars / 64 hex), and failed-network recovery.
+  - **Bluetooth, BT DAC & AVRCP**: Built-in D-Bus `org.bluez.Agent1` (`NoInputNoOutput`) with auto re-registration; BR/EDR discovery & Classic `Class` filtering; direct D-Bus adapter/device control with BlueALSA readiness check; fixed `bluealsa-aplay` (`bluealsactl soft-volume` instead of unsupported `--volume=software`, rollback on start failure); fixed OBEX cover header (`out[0] = id`) and double `take_phone_cmd()`; wired remote BT headset disconnect into `shelf-audiod` auto-pause.
+  - **USB OTG & USB DAC**: Fixed `mount(2)` VFS flags, FAT BPB / ext2/3/4 support, UDC unbinding before `NormalDRP`, and sysfs `major:minor` node reconciliation for `/dev/snd/*` and `/dev/sd*`; fixed `resample_and_write()` unsigned underflow; hardened `shelf_audiod.c` (`FD_CLOEXEC`, bounded `bt_output_close()` kill/reap, immediate USB DAC write-failure auto-pause, `hci0` boot-fallback guard) while preserving all SonaOS per-output volume, ear-cap, and telemetry features.
+- **Playback, Tags, Lyrics, Keys, Battery, Calculator & Video (`src/shelf_music.c`, `src/shelf_tags.c`, `src/shelf_embedded.c`, `src/shelf_battery.c`, `src/shelf_keys.c`, `src/calculator_engine.c`, `src/video/shelf_video_main.c`)**:
+  - Serialized concurrent `shelf-musicd` state/config file writes with `d->io_lock`; fixed AIFF trailing-chunk static, gapless failure retry loop, `play_path` shuffle invalidation, `rescan` empty/deleted-track edge cases, manual stop/clear disarming `SLEEP_TRACK`, strict integer parsing on FIFO commands, and live mid-track ReplayGain updates.
+  - Fixed `id3_txxx()` 1-byte stack overflow & UTF-16 BOM handling, ID3v2-prefixed FLAC tags, 4-byte MP4 `trkn`/`disk` atoms, UTF-8 SYLT synced lyrics & empty interlude lines, and FLAC comment block cap.
+  - Fixed `shelf_battery.c` early `break` missing external power; fixed volume-key double-tap, `tap=none` double-tap reachability, and double-tap+hold repeat; fixed Calculator unary `-` after `*`/`/` and scientific notation chaining (`1e+12+1`); fixed Video pause-resume clean frame restoration, `audio_thread` FD leak & EOF hang.
+- **SonaOS v3 UI & Lifecycle Hardening (`src/app_settings.c`, `src/settings/*`, `src/shelf_music_ui.c`, `src/music/*`, `src/app_clock.c`, `src/app_files.c`, `src/shelf_ui.c`)**:
+  - Replaced single `back_page` in Settings with a 6-deep `back_stack` (fixes `System -> Display -> Theme` back loop); replaced ephemeral folder index in `music_browse.c` with path matching (fixes OOB read after rescan); fixed `music_cover.c` dangling `lv_image` pointers on active buffer free & LRU eviction (`LRU_MAX_BINDINGS = 16`); fixed 17 KB BT cover pixel leak & missing BT device name refresh in `settings_connect.c`; fixed empty/shrunk library reload in `shelf_music_ui.c`, `app_clock.c` tab-switch animation UAF, `settings_audio.c` volume slider cap clamp, and Wi-Fi/BT/OTG UI status contracts.
+
 ## [3.0.0] - 2026-12-24
 
 Major **SonaOS v3.0.0** architecture, multi-theme, tactile motion, and HiBy R1 hardware-hardening release.

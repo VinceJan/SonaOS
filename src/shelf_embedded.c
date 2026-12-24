@@ -290,31 +290,41 @@ static void parse_sylt(const uint8_t * body, size_t size, shelf_embedded_t * out
             if (next <= pos || next > size) break;
             size_t text_end = next - 2;
             if (text_end < pos) break;
-            char * text = decode_text(enc, body + start, text_end - start);
-            if (!text) break;
+            char * text = (text_end > start)
+                ? decode_text(enc, body + start, text_end - start)
+                : NULL;
+            if (text_end > start && !text) break;
             pos = next;
             if (pos + 4 > size) { free(text); break; }
             uint32_t ms = be32(body + pos);
             pos += 4;
-            char * nl = strpbrk(text, "\r\n");
-            if (nl) *nl = '\0';
+            if (text) {
+                char * nl = strpbrk(text, "\r\n");
+                if (nl) *nl = '\0';
+            }
             int n = snprintf(lrc + used, EMB_LYRICS_MAX - used, "[%02u:%02u.%02u]%s\n",
-                             ms / 60000u, (ms / 1000u) % 60u, (ms % 1000u) / 10u, text);
+                             ms / 60000u, (ms / 1000u) % 60u, (ms % 1000u) / 10u,
+                             text ? text : "");
             if (n > 0 && used + (size_t) n < EMB_LYRICS_MAX) used += (size_t) n;
             free(text);
         } else {
             while (pos < size && body[pos]) pos++;
             if (pos >= size) break;
-            char * text = decode_text(0, body + start, pos - start);
+            char * text = (pos > start)
+                ? decode_text(enc, body + start, pos - start)
+                : NULL;
+            if (pos > start && !text) break;
             pos++; /* NUL */
-            if (!text) break;
             if (pos + 4 > size) { free(text); break; }
             uint32_t ms = be32(body + pos);
             pos += 4;
-            char * nl = strpbrk(text, "\r\n");
-            if (nl) *nl = '\0';
+            if (text) {
+                char * nl = strpbrk(text, "\r\n");
+                if (nl) *nl = '\0';
+            }
             int n = snprintf(lrc + used, EMB_LYRICS_MAX - used, "[%02u:%02u.%02u]%s\n",
-                             ms / 60000u, (ms / 1000u) % 60u, (ms % 1000u) / 10u, text);
+                             ms / 60000u, (ms / 1000u) % 60u, (ms % 1000u) / 10u,
+                             text ? text : "");
             if (n > 0 && used + (size_t) n < EMB_LYRICS_MAX) used += (size_t) n;
             free(text);
         }
@@ -369,15 +379,15 @@ static bool parse_id3_at(FILE * f, uint64_t tag_at, shelf_embedded_t * out, unsi
             flags = (uint16_t) (((uint16_t) fh[8] << 8) | fh[9]);
             if (major >= 4) {
                 size_t plain = be32(fh + 4);
-                size_t after_plain = pos + header_len + plain;
-                if (plain != frame_size && plain <= size - pos - header_len &&
-                    after_plain == size)
-                    frame_size = plain;
-                else if (plain != frame_size && plain <= size - pos - header_len &&
-                         after_plain + 10 <= size &&
+                size_t avail = size - pos - header_len;
+                if (plain != frame_size && plain <= avail) {
+                    size_t after_plain = pos + header_len + plain;
+                    if (after_plain == size ||
+                        (after_plain + 10 <= size &&
                          isupper((unsigned char) tag[after_plain]) &&
-                         isupper((unsigned char) tag[after_plain + 1]))
-                    frame_size = plain;
+                         isupper((unsigned char) tag[after_plain + 1])))
+                        frame_size = plain;
+                }
             }
         }
         size_t body = pos + header_len;
@@ -509,8 +519,8 @@ static bool parse_flac(FILE * f, shelf_embedded_t * out, unsigned want)
         unsigned type = bh[0] & 0x7f;
         uint32_t len = ((uint32_t) bh[1] << 16) | ((uint32_t) bh[2] << 8) | bh[3];
         uint64_t body = pos + 4;
-        if ((type == 6 && (want & SHELF_EMBED_COVER) && len >= 32 && len <= EMB_COVER_MAX + 64) ||
-            (type == 4 && (want & SHELF_EMBED_LYRICS) && len >= 8 && len <= EMB_LYRICS_MAX + 4096)) {
+        if ((type == 6 && (want & SHELF_EMBED_COVER) && len >= 32 && len <= EMB_COVER_MAX + 4096) ||
+            (type == 4 && (want & SHELF_EMBED_LYRICS) && len >= 8 && len <= EMB_TAG_MAX)) {
             uint8_t * block = (uint8_t *) malloc(len);
             if (!block) break;
             if (fseeko(f, (off_t) body, SEEK_SET) == 0 &&

@@ -284,17 +284,22 @@ static void id3_txxx(const uint8_t * data, size_t n, shelf_tags_t * out)
     } else {
         /* UTF-16 description: match the ASCII characters in the low bytes. */
         size_t i = 0;
+        bool le = (enc == 1);
+        if (enc == 1 && len >= 2) {
+            if (p[0] == 0xfe && p[1] == 0xff) { le = false; i = 2; }
+            else if (p[0] == 0xff && p[1] == 0xfe) { le = true; i = 2; }
+        }
+        bool invalid = false;
         while (i + 1 < len && (p[i] || p[i + 1])) {
-            uint16_t u = enc == 1 ? (uint16_t) (p[i] | (p[i + 1] << 8))
-                                  : (uint16_t) ((p[i] << 8) | p[i + 1]);
-            if (u == 0xfeff && i == 0) { i += 2; continue; }
+            uint16_t u = le ? (uint16_t) (p[i] | (p[i + 1] << 8))
+                            : (uint16_t) ((p[i] << 8) | p[i + 1]);
             if (u >= 0x20 && u < 0x7f && dlen < sizeof(desc) - 1)
                 desc[dlen++] = (char) u;
             else
-                dlen = sizeof(desc);
+                invalid = true;
             i += 2;
         }
-        if (i + 1 >= len) return;
+        if (i + 1 >= len || invalid) return;
         desc[dlen] = '\0';
         p += i + 2;
         len -= i + 2;
@@ -665,7 +670,8 @@ static void parse_vorbis_comments(const uint8_t * data, size_t len, size_t off,
 
 static bool flac_parse(FILE * f, shelf_tags_t * out)
 {
-    if (fseeko(f, 0, SEEK_SET) != 0) return false;
+    uint64_t start = id3v2_skip_size(f);
+    if (fseeko(f, (off_t) start, SEEK_SET) != 0) return false;
     uint8_t h[4];
     if (fread(h, 1, 4, f) != 4) return false;
     if (memcmp(h, "fLaC", 4) != 0) return false;
@@ -805,7 +811,7 @@ static void mp4_parse_ilst(FILE * f, mp4_box_t ilst, shelf_tags_t * out)
                                     }
                                     free(buf);
                                 }
-                            } else if ((is_trkn || is_disk) && clen >= 6 && clen <= 64) {
+                            } else if ((is_trkn || is_disk) && clen >= 4 && clen <= 64) {
                                 uint8_t b[64];
                                 if (fread(b, 1, (size_t) clen, f) == (size_t) clen) {
                                     if (is_trkn) out->track = be16(b + 2);

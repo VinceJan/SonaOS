@@ -510,6 +510,14 @@ static void wps_cancel_timers(void)
 void music_wps_reset_runtime(void)
 {
     wps_cancel_timers();
+    if (g_music.wps_root && lv_obj_is_valid(g_music.wps_root))
+        shelf_anim_cancel(g_music.wps_root);
+    if (g_music.wps_cover && lv_obj_is_valid(g_music.wps_cover))
+        shelf_anim_cancel(g_music.wps_cover);
+    if (g_music.wps_like_badge && lv_obj_is_valid(g_music.wps_like_badge))
+        shelf_anim_cancel(g_music.wps_like_badge);
+    if (g_music.wps_lyrics_panel && lv_obj_is_valid(g_music.wps_lyrics_panel))
+        shelf_anim_cancel(g_music.wps_lyrics_panel);
     s_wps_dragging = false;
     s_wps_axis = 0;
     s_wps_drag_dy = 0;

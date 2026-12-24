@@ -299,7 +299,7 @@ typedef struct {
     struct {
         int                        tab;
         int                        drill_mode;
-        int                        folder;
+        char                       filter_folder[SHELF_AUDIO_PATH_LEN];
         char                       filter_artist[192];
         char                       filter_album[192];
         char                       selected_album[192]; /* Artist Detail album toggle */

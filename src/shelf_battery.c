@@ -17,7 +17,6 @@ static shelf_battery_state_t g_state;
 static uint64_t g_last_poll;
 static bool g_have_last;
 static bool g_last_ext;
-static bool g_last_charging;
 static bool g_last_full;
 
 static uint64_t now_ms(void)
@@ -73,7 +72,6 @@ static void read_battery(shelf_battery_state_t * out)
         if (strcasecmp(type, "Battery") == 0) {
             if (!best[0] || strcasecmp(ent->d_name, "battery") == 0)
                 snprintf(best, sizeof(best), "%s", ent->d_name);
-            if (strcasecmp(ent->d_name, "battery") == 0) break;
         } else if (supply_online(ent->d_name, type)) {
             out->external_power = true;
         }
@@ -111,7 +109,6 @@ void shelf_battery_init(void)
     g_state = st;
     g_have_last = true;
     g_last_ext = st.external_power;
-    g_last_charging = st.charging;
     g_last_full = st.full;
     g_last_poll = now_ms();
 }
@@ -156,7 +153,6 @@ bool shelf_battery_poll(shelf_battery_state_t * out, shelf_battery_event_t * eve
         }
     }
     g_last_ext = st.external_power;
-    g_last_charging = st.charging;
     g_last_full = st.full;
     g_have_last = true;
     g_state = st;

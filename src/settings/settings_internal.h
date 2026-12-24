@@ -40,6 +40,8 @@ enum {
     CAT_SYSTEM,
 };
 
+#define SETTINGS_BACK_STACK_MAX 6
+
 typedef struct {
     lv_obj_t * parent;
     lv_obj_t * root;
@@ -48,7 +50,8 @@ typedef struct {
     int        page;
     int        pending_page;
     int        pending_dir;
-    int        back_page;
+    int        back_stack[SETTINGS_BACK_STACK_MAX];
+    int        back_depth;
     uint32_t   last_refresh;
 } settings_ctx_t;
 
@@ -65,6 +68,8 @@ void       settings_set_label_changed(lv_obj_t * lbl, const char * text);
 void       settings_build_header(const char * title_text, const char * subtitle_text);
 lv_obj_t * settings_build_scroll(void);
 void       settings_request_page(int page, int dir);
+void       settings_push_page(int page);
+void       settings_pop_page(void);
 void       settings_open_confirm(const char * title, const char * body,
                                  const char * confirm_text, bool destructive,
                                  lv_event_cb_t on_confirm, void * ud);

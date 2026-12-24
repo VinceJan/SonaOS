@@ -921,13 +921,14 @@ void music_browse_render(bool force)
         }
 
         if (ri >= MUSIC_ROW_POOL_SIZE) continue;
+        int id = ent->id;
+        if (!g_music.tracks || id < 0 || id >= g_music.track_count) continue;
         music_row_slot_t * slot = &g_music.browse.rows[ri++];
         if (!slot->row) continue;
 
         lv_obj_remove_flag(slot->row, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_y(slot->row, ent->y);
 
-        int id = ent->id;
         bool hl = !is_grp && id == g_music.highlight;
         layout_row_slot(slot, list_w, hl, is_grp, hl);
 
@@ -1042,8 +1043,10 @@ void music_browse_filter(void)
                     strcasecmp(music_track_album_artist(t), g_music.browse.filter_artist) != 0)
                     continue;
             } else if (g_music.browse.drill_mode == MUSIC_DRILL_FOLDER &&
-                       g_music.browse.folder >= 0) {
-                if (folder_cmp(&i, &g_music.browse.folder)) continue;
+                       g_music.browse.filter_folder[0]) {
+                char fpath[SHELF_AUDIO_PATH_LEN];
+                folder_path(i, fpath);
+                if (strcmp(fpath, g_music.browse.filter_folder) != 0) continue;
             }
             if (*q && !strcasestr(t->title, q) && !strcasestr(t->artist, q) &&
                 !strcasestr(t->album, q))
@@ -1133,6 +1136,14 @@ void music_browse_filter(void)
     if (!show_gallery) {
         lv_obj_scroll_to_y(g_music.browse.list, 0, LV_ANIM_OFF);
         shelf_ui_collapsible_reset(&g_music.browse.collapsible, false);
+    } else if (g_music.browse.list) {
+        int vh = lv_obj_get_height(g_music.browse.list);
+        int max_sy = total_h - (vh > 0 ? vh : MUSIC_BROWSE_H_FULL);
+        if (max_sy < 0) max_sy = 0;
+        if (lv_obj_get_scroll_y(g_music.browse.list) > max_sy) {
+            lv_obj_scroll_to_y(g_music.browse.list, max_sy, LV_ANIM_OFF);
+            shelf_ui_collapsible_sync(&g_music.browse.collapsible);
+        }
     }
     music_browse_render(true);
 }
@@ -1159,7 +1170,7 @@ void music_browse_select(int tab)
 
     g_music.browse.tab = tab;
     g_music.browse.drill_mode = MUSIC_DRILL_NONE;
-    g_music.browse.folder = -1;
+    g_music.browse.filter_folder[0] = '\0';
     g_music.browse.filter_artist[0] = '\0';
     g_music.browse.filter_album[0] = '\0';
     g_music.browse.selected_album[0] = '\0';
@@ -1220,7 +1231,7 @@ void music_browse_pop_drill(void)
     int saved_sy = g_music.browse.saved_parent_sy;
     int tab = g_music.browse.tab;
     g_music.browse.drill_mode = MUSIC_DRILL_NONE;
-    g_music.browse.folder = -1;
+    g_music.browse.filter_folder[0] = '\0';
     g_music.browse.filter_artist[0] = '\0';
     g_music.browse.filter_album[0] = '\0';
     g_music.browse.selected_album[0] = '\0';
@@ -1349,7 +1360,9 @@ static void browse_artist_card_click_cb(lv_event_t * e)
 static void browse_row_click_cb(lv_event_t * e)
 {
     music_row_slot_t * slot = (music_row_slot_t *) lv_event_get_user_data(e);
-    if (!slot || slot->bound_id < 0) return;
+    if (!slot || slot->bound_id < 0 || !g_music.tracks ||
+        slot->bound_id >= g_music.track_count)
+        return;
     int id = slot->bound_id;
     shelf_ime_hide();
 
@@ -1367,9 +1380,9 @@ static void browse_row_click_cb(lv_event_t * e)
     if (g_music.browse.list)
         g_music.browse.saved_parent_sy = (int) lv_obj_get_scroll_y(g_music.browse.list);
     g_music.browse.drill_mode = MUSIC_DRILL_FOLDER;
-    g_music.browse.folder = id;
     char path[SHELF_AUDIO_PATH_LEN];
     folder_path(id, path);
+    snprintf(g_music.browse.filter_folder, sizeof(g_music.browse.filter_folder), "%s", path);
     const char * slash = strrchr(path, '/');
     lv_label_set_text(g_music.browse.drill_title, slash && slash[1] ? slash + 1 : path);
     lv_textarea_set_placeholder_text(g_music.browse.search, "搜索歌曲");
@@ -1545,7 +1558,9 @@ void music_browse_apply_theme(void)
     }
     int list_w = g_music.browse.has_index ? MUSIC_LIST_W_INDEX : MUSIC_LIST_W_FULL;
     resize_sec_pool(list_w);
-    if (g_music.browse.drill_mode == MUSIC_DRILL_ARTIST) {
+    if (g_music.browse.drill_mode == MUSIC_DRILL_ARTIST &&
+        g_music.browse.detail_gallery &&
+        lv_obj_is_valid(g_music.browse.detail_gallery)) {
         g_music.browse.detail_gallery_artist[0] = '\0';
         browse_rebuild_detail_gallery();
         snprintf(g_music.browse.detail_gallery_artist,

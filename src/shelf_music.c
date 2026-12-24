@@ -73,6 +73,7 @@ enum {
 
 typedef struct {
     pthread_mutex_t lock;
+    pthread_mutex_t io_lock;
     pthread_cond_t cond;
     int state;
     int track;
@@ -124,6 +125,7 @@ typedef struct {
     FILE * aiff_fp;
     shelf_aiff_info_t aiff;
     uint8_t * aiff_buf;
+    uint64_t aiff_pos;
     alac_decoder_t * alac;
 #ifdef SHELF_TARGET_AUDIO_DECODERS
     aac_decoder_t * aac;
@@ -342,8 +344,12 @@ static void write_state(daemon_t * d)
     const char * st = state == SHELF_AUDIO_PLAYING ? "playing" :
                       state == SHELF_AUDIO_PAUSED ? "paused" : "stopped";
 
+    pthread_mutex_lock(&d->io_lock);
     FILE * f = fopen(SHELFD_STATE ".tmp", "w");
-    if (!f) return;
+    if (!f) {
+        pthread_mutex_unlock(&d->io_lock);
+        return;
+    }
     fprintf(f, "state=%s\n", st);
     fprintf(f, "track=%d\n", track);
     fprintf(f, "total=%d\n", total);
@@ -373,6 +379,7 @@ static void write_state(daemon_t * d)
     fprintf(f, "next_artist=%s\n", next_artist);
     fclose(f);
     rename(SHELFD_STATE ".tmp", SHELFD_STATE);
+    pthread_mutex_unlock(&d->io_lock);
 }
 
 /* ------------------------------------------------------------- settings */
@@ -399,8 +406,10 @@ static void save_config(daemon_t * d)
     char path[SHELF_PATH_LEN], tmp[SHELF_PATH_LEN + 8];
     shelf_path(path, sizeof(path), "/music.cfg");
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    pthread_mutex_lock(&d->io_lock);
     FILE * f = fopen(tmp, "w");
     if (!f) {
+        pthread_mutex_unlock(&d->io_lock);
         shelf_log("cannot write %s: %s", path, strerror(errno));
         return;
     }
@@ -414,6 +423,7 @@ static void save_config(daemon_t * d)
     }
     fclose(f);
     rename(tmp, path);
+    pthread_mutex_unlock(&d->io_lock);
 }
 
 static void load_config(daemon_t * d)
@@ -571,17 +581,24 @@ static int manual_step(daemon_t * d, int delta)
         int np = (pos + delta) % d->queue_count;
         if (np < 0) np += d->queue_count;
         d->qpos = np;
-        return d->queue[np];
+        int idx = d->queue[np];
+        return (idx >= 0 && idx < d->total) ? idx : 0;
     }
     if (d->total <= 0) return 0;
+    int base = (d->track >= 0 && d->track < d->total) ? d->track : 0;
     if (d->mode == MODE_SHUFFLE) {
-        if (!d->shuffle_order && !shuffle_build(d))
-            return (d->track + delta + d->total) % d->total;
+        if (!d->shuffle_order && !shuffle_build(d)) {
+            int np = (base + delta) % d->total;
+            return np < 0 ? np + d->total : np;
+        }
         shuffle_sync(d);
-        d->shuffle_pos = (d->shuffle_pos + delta + d->total) % d->total;
+        int np = (d->shuffle_pos + delta) % d->total;
+        if (np < 0) np += d->total;
+        d->shuffle_pos = np;
         return d->shuffle_order[d->shuffle_pos];
     }
-    return (d->track + delta + d->total) % d->total;
+    int np = (base + delta) % d->total;
+    return np < 0 ? np + d->total : np;
 }
 
 /* -------------------------------------------------------------- decoders */
@@ -590,11 +607,18 @@ static uint32_t aiff_read_pcm(decoder_t * dec, uint32_t frames)
 {
     const shelf_aiff_info_t * ai = &dec->aiff;
     if (!dec->aiff_fp || !dec->aiff_buf) return 0;
+    if (frames > PERIOD_SIZE) frames = PERIOD_SIZE;
+    if (ai->frames > 0) {
+        if (dec->aiff_pos >= ai->frames) return 0;
+        uint64_t remain = ai->frames - dec->aiff_pos;
+        if (frames > remain) frames = (uint32_t) remain;
+    }
     size_t bytes = (size_t) (ai->bits / 8);
     size_t frame_bytes = bytes * (size_t) ai->channels;
-    if (frame_bytes == 0) return 0;
+    if (frame_bytes == 0 || frames == 0) return 0;
     size_t got = fread(dec->aiff_buf, 1, (size_t) frames * frame_bytes, dec->aiff_fp);
     uint32_t nframes = (uint32_t) (got / frame_bytes);
+    dec->aiff_pos += nframes;
     size_t samples = (size_t) nframes * (size_t) ai->channels;
     const uint8_t * p = dec->aiff_buf;
     for (size_t i = 0; i < samples; i++) {
@@ -675,6 +699,13 @@ static bool decoder_open(decoder_t * dec, const char * path)
         dec->channels = (uint32_t) dec->aiff.channels;
         dec->rate = dec->aiff.sample_rate;
         dec->total_frames = dec->aiff.frames;
+        dec->aiff_pos = 0;
+        if (fseeko(dec->aiff_fp, (off_t) dec->aiff.data_offset, SEEK_SET) != 0) {
+            shelf_log("decode: cannot seek AIFF data %s", path);
+            fclose(dec->aiff_fp);
+            dec->aiff_fp = NULL;
+            return false;
+        }
         size_t frame_bytes = (size_t) dec->aiff.channels *
                              (size_t) (dec->aiff.bits / 8);
         dec->aiff_buf = (uint8_t *) malloc((size_t) PERIOD_SIZE * frame_bytes);
@@ -846,7 +877,9 @@ static bool decoder_seek(decoder_t * dec, uint64_t frame)
         size_t frame_bytes = (size_t) dec->aiff.channels *
                              (size_t) (dec->aiff.bits / 8);
         uint64_t off = dec->aiff.data_offset + frame * frame_bytes;
-        return fseeko(dec->aiff_fp, (off_t) off, SEEK_SET) == 0;
+        if (fseeko(dec->aiff_fp, (off_t) off, SEEK_SET) != 0) return false;
+        dec->aiff_pos = frame;
+        return true;
     }
     if (dec->type == 9)
         return alac_seek_to_pcm_frame(dec->alac, frame);
@@ -1088,6 +1121,7 @@ static int play_from(daemon_t * d, int index, int generation)
     d->error[0] = '\0';
     float gain_db = track_gain_db(d, &cur_tr->tags);
     int32_t gain_q16 = gain_q16_from_db(gain_db);
+    int last_rgain = d->rgain;
     pthread_mutex_unlock(&d->lock);
 
     shelf_log("play [%d/%d] %s (%uHz, %u ch, %llu ms)",
@@ -1122,6 +1156,11 @@ static int play_from(daemon_t * d, int index, int generation)
         uint64_t seek_ms = d->seek_ms;
         int sleep_mode = d->sleep_mode;
         uint64_t sleep_end_ms = d->sleep_end_ms;
+        if (d->rgain != last_rgain) {
+            last_rgain = d->rgain;
+            gain_db = track_gain_db(d, &cur_tr->tags);
+            gain_q16 = gain_q16_from_db(gain_db);
+        }
         if (seek) d->seek_req = 0;
         pthread_mutex_unlock(&d->lock);
 
@@ -1322,6 +1361,7 @@ static int play_from(daemon_t * d, int index, int generation)
                 d->position_ms = 0;
                 d->duration_ms = ndur;
                 snprintf(d->title, sizeof(d->title), "%s", cur_tr->tags.title);
+                last_rgain = d->rgain;
                 gain_db = track_gain_db(d, &cur_tr->tags);
                 gain_q16 = gain_q16_from_db(gain_db);
             }
@@ -1380,8 +1420,11 @@ static int play_from(daemon_t * d, int index, int generation)
     }
     if (result == TRACK_FAILED) {
         pthread_mutex_lock(&d->lock);
-        if (d->generation == generation && d->error[0] == '\0')
-            snprintf(d->error, sizeof(d->error), "playback failed");
+        if (d->generation == generation) {
+            if (d->error[0] == '\0')
+                snprintf(d->error, sizeof(d->error), "playback failed");
+            d->state = SHELF_AUDIO_STOPPED;
+        }
         pthread_mutex_unlock(&d->lock);
     }
 
@@ -1482,7 +1525,7 @@ static bool queue_load_file_locked(daemon_t * d)
         free(d->queue);
         d->queue = NULL;
         d->queue_count = 0;
-        return false;
+        return true;
     }
     int pos = queue_find_locked(d, d->track);
     d->qpos = pos >= 0 ? pos : 0;
@@ -1529,6 +1572,9 @@ static bool queue_add_track_locked(daemon_t * d, int lib_idx, bool insert_next)
             d->queue_count = 1;
             d->qpos = 0;
             d->track = lib_idx;
+            d->position_ms = 0;
+            d->resume_pending = 0;
+            d->resume_ms = 0;
             d->duration_ms = d->tracks[lib_idx].tags.duration_ms;
             snprintf(d->title, sizeof(d->title), "%s", d->tracks[lib_idx].tags.title);
         }
@@ -1584,6 +1630,7 @@ static void * rescan_thread(void * arg)
             memset(grown + lib.count, 0, 64 * sizeof(*grown));
         }
     }
+    bool notify_abort = false;
     pthread_mutex_lock(&d->lock);
     if (ok && !d->quit) {
         d->rescan_lib = lib;
@@ -1593,9 +1640,11 @@ static void * rescan_thread(void * arg)
     } else {
         shelf_library_free(&lib);
         d->scanning = 0;
+        notify_abort = !d->quit;
     }
     d->rescan_running = 0;
     pthread_mutex_unlock(&d->lock);
+    if (notify_abort) write_state(d);
     return NULL;
 }
 
@@ -1673,6 +1722,9 @@ static void apply_rescan_result(daemon_t * d)
                 d->qpos = 0;
             }
             queue_changed = true;
+        } else {
+            queue_drop_locked(d);
+            queue_changed = true;
         }
     }
 
@@ -1682,12 +1734,52 @@ static void apply_rescan_result(daemon_t * d)
     d->capacity = new_cap;
 
     int mapped_cur = find_track_match(new_tracks, new_count, cur_path, cur_start);
+    bool idle_or_pending = (d->state == SHELF_AUDIO_STOPPED) ||
+                           (d->state == SHELF_AUDIO_PAUSED && d->resume_pending);
     if (mapped_cur >= 0) {
         d->track = mapped_cur;
-    } else if (d->track >= new_count) {
+        if (idle_or_pending && new_tracks) {
+            d->duration_ms = new_tracks[mapped_cur].tags.duration_ms;
+            snprintf(d->title, sizeof(d->title), "%s", new_tracks[mapped_cur].tags.title);
+            if (d->duration_ms && d->position_ms > d->duration_ms)
+                d->position_ms = d->duration_ms;
+            if (d->duration_ms && d->resume_ms > d->duration_ms)
+                d->resume_ms = d->duration_ms;
+        }
+    } else if (new_count <= 0) {
+        d->track = 0;
+        if (idle_or_pending) {
+            d->state = SHELF_AUDIO_STOPPED;
+            d->position_ms = 0;
+            d->duration_ms = 0;
+            d->resume_pending = 0;
+            d->resume_ms = 0;
+            d->title[0] = '\0';
+        }
+    } else if (idle_or_pending) {
+        int next_idx = (d->queue && d->queue_count > 0 &&
+                        d->qpos >= 0 && d->qpos < d->queue_count)
+                       ? d->queue[d->qpos] : 0;
+        if (next_idx < 0 || next_idx >= new_count) next_idx = 0;
+        d->track = next_idx;
+        d->state = SHELF_AUDIO_STOPPED;
+        d->position_ms = 0;
+        d->resume_pending = 0;
+        d->resume_ms = 0;
+        d->duration_ms = new_tracks[next_idx].tags.duration_ms;
+        snprintf(d->title, sizeof(d->title), "%s", new_tracks[next_idx].tags.title);
+    } else if (d->track < 0 || d->track >= new_count) {
         d->track = 0;
     }
-    if (d->mode == MODE_SHUFFLE) shuffle_build(d);
+
+    if (d->mode == MODE_SHUFFLE) {
+        shuffle_build(d);
+    } else {
+        free(d->shuffle_order);
+        d->shuffle_order = NULL;
+        d->shuffle_pos = 0;
+    }
+    int logged_track = d->track;
     d->scanning = 0;
     d->scan_found = new_count;
     pthread_mutex_unlock(&d->lock);
@@ -1696,7 +1788,22 @@ static void apply_rescan_result(daemon_t * d)
     write_list(d);
     if (queue_changed) write_queue(d);
     write_state(d);
-    shelf_log("rescan: applied %d tracks (current track=%d)", new_count, d->track);
+    shelf_log("rescan: applied %d tracks (current track=%d)", new_count, logged_track);
+}
+
+static bool parse_int_arg(const char * s, int * out)
+{
+    if (!s || !out) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return false;
+    char * end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return false;
+    *out = (int) v;
+    return true;
 }
 
 static void handle_command(daemon_t * d, char * line)
@@ -1725,8 +1832,8 @@ static void handle_command(daemon_t * d, char * line)
             snprintf(d->error, sizeof(d->error), "no tracks");
         }
     } else if (strncmp(line, "play ", 5) == 0) {
-        int index = atoi(line + 5);
-        if (index >= 0 && index < d->total) {
+        int index = -1;
+        if (parse_int_arg(line + 5, &index) && index >= 0 && index < d->total) {
             if (d->queue_count > 0) {
                 int pos = queue_find_locked(d, index);
                 if (pos >= 0) {
@@ -1758,6 +1865,7 @@ static void handle_command(daemon_t * d, char * line)
             for (int i = 0; i < d->total; i++) {
                 if (strcmp(d->tracks[i].path, path) == 0) { index = i; break; }
             }
+            bool added = false;
             if (index < 0 && d->total < d->capacity) {
                 index = d->total;
                 shelf_track_t * tr = &d->tracks[index];
@@ -1775,6 +1883,10 @@ static void handle_command(daemon_t * d, char * line)
                         if (dot && dot != tr->tags.title) *dot = '\0';
                     }
                     d->total++;
+                    free(d->shuffle_order);
+                    d->shuffle_order = NULL;
+                    d->shuffle_pos = 0;
+                    added = true;
                     save_list = true;
                 } else {
                     index = -1;
@@ -1792,6 +1904,10 @@ static void handle_command(daemon_t * d, char * line)
                 d->position_ms = 0;
                 d->duration_ms = d->tracks[index].tags.duration_ms;
                 snprintf(d->title, sizeof(d->title), "%s", d->tracks[index].tags.title);
+                if (d->mode == MODE_SHUFFLE) {
+                    if (added || !d->shuffle_order) shuffle_build(d);
+                    else shuffle_sync(d);
+                }
                 save = true;
             } else {
                 snprintf(d->error, sizeof(d->error), "path queue full");
@@ -1805,8 +1921,8 @@ static void handle_command(daemon_t * d, char * line)
             save_queue = true;
         }
     } else if (strncmp(line, "queue_play ", 11) == 0) {
-        int pos = atoi(line + 11);
-        if (d->queue_count > 0 && pos >= 0 && pos < d->queue_count) {
+        int pos = -1;
+        if (parse_int_arg(line + 11, &pos) && d->queue_count > 0 && pos >= 0 && pos < d->queue_count) {
             int index = d->queue[pos];
             if (index >= 0 && index < d->total) {
                 d->qpos = pos;
@@ -1826,8 +1942,8 @@ static void handle_command(daemon_t * d, char * line)
             snprintf(d->error, sizeof(d->error), "bad queue index");
         }
     } else if (strncmp(line, "queue_remove ", 13) == 0) {
-        int pos = atoi(line + 13);
-        if (d->queue_count > 0 && pos >= 0 && pos < d->queue_count) {
+        int pos = -1;
+        if (parse_int_arg(line + 13, &pos) && d->queue_count > 0 && pos >= 0 && pos < d->queue_count) {
             for (int i = pos; i + 1 < d->queue_count; i++)
                 d->queue[i] = d->queue[i + 1];
             d->queue_count--;
@@ -1866,11 +1982,16 @@ static void handle_command(daemon_t * d, char * line)
         d->position_ms = 0;
         d->resume_pending = 0;
         d->resume_ms = 0;
+        if (d->sleep_mode == SLEEP_TRACK) {
+            d->sleep_mode = SLEEP_OFF;
+            d->sleep_end_ms = 0;
+            d->sleep_shutdown = 0;
+        }
         save = true;
         save_queue = true;
     } else if (strncmp(line, "queue_insert_next ", 18) == 0) {
-        int idx = atoi(line + 18);
-        if (queue_add_track_locked(d, idx, true)) {
+        int idx = -1;
+        if (parse_int_arg(line + 18, &idx) && queue_add_track_locked(d, idx, true)) {
             d->error[0] = '\0';
             save = true;
             save_queue = true;
@@ -1878,8 +1999,8 @@ static void handle_command(daemon_t * d, char * line)
             snprintf(d->error, sizeof(d->error), "bad track index");
         }
     } else if (strncmp(line, "queue_append ", 13) == 0) {
-        int idx = atoi(line + 13);
-        if (queue_add_track_locked(d, idx, false)) {
+        int idx = -1;
+        if (parse_int_arg(line + 13, &idx) && queue_add_track_locked(d, idx, false)) {
             d->error[0] = '\0';
             save = true;
             save_queue = true;
@@ -1961,6 +2082,11 @@ static void handle_command(daemon_t * d, char * line)
         d->position_ms = 0;
         d->resume_pending = 0;
         d->resume_ms = 0;
+        if (d->sleep_mode == SLEEP_TRACK) {
+            d->sleep_mode = SLEEP_OFF;
+            d->sleep_end_ms = 0;
+            d->sleep_shutdown = 0;
+        }
         save = true;
     } else if (strcmp(line, "next") == 0 || strcmp(line, "prev") == 0) {
         if (d->total > 0) {
@@ -2064,6 +2190,7 @@ int main(void)
     daemon_t d;
     memset(&d, 0, sizeof(d));
     pthread_mutex_init(&d.lock, NULL);
+    pthread_mutex_init(&d.io_lock, NULL);
     pthread_cond_init(&d.cond, NULL);
     d.state = SHELF_AUDIO_STOPPED;
     d.mode = MODE_REPEAT_ALL;
@@ -2242,6 +2369,9 @@ int main(void)
     free(d.shuffle_order);
     free(d.queue);
     free(d.tracks);
+    pthread_cond_destroy(&d.cond);
+    pthread_mutex_destroy(&d.io_lock);
+    pthread_mutex_destroy(&d.lock);
     shelf_log("shelf-musicd exited");
     return 0;
 }

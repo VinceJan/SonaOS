@@ -665,15 +665,13 @@ static void display_screen_off_cb(lv_event_t * e)
 static void display_goto_theme_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    g_settings.back_page = PAGE_DISPLAY;
-    settings_request_page(PAGE_THEME, +1);
+    settings_push_page(PAGE_THEME);
 }
 
 static void display_goto_lock_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    g_settings.back_page = PAGE_DISPLAY;
-    settings_request_page(PAGE_LOCK, +1);
+    settings_push_page(PAGE_LOCK);
 }
 
 void settings_build_display_page(void)

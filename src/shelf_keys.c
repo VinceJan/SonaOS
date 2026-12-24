@@ -393,19 +393,18 @@ static void on_key_up(shelf_key_t key, uint32_t now,
     }
     if (s->hold_fired) return;
     shelf_key_action_t tap = g_cfg.tap[key];
-    if (tap == SHELF_ACT_NONE) return;
     if (g_cfg.double_tap[key] != SHELF_ACT_NONE) {
-        /* Volume keys should respond with minimum latency even if a double
-         * binding exists; others defer briefly to disambiguate. */
-        if (key == SHELF_KEY_VOL_UP || key == SHELF_KEY_VOL_DOWN) {
-            emit_action(&g_cfg, tap, key, false, 0, cb, user);
-        } else {
-            s->tap_pending = true;
-            s->tap_time = now;
-        }
-    } else {
+        s->tap_pending = true;
+        s->tap_time = now;
+    } else if (tap != SHELF_ACT_NONE) {
         emit_action(&g_cfg, tap, key, false, 0, cb, user);
     }
+}
+
+static bool action_is_repeatable(shelf_key_action_t act)
+{
+    return act == SHELF_ACT_VOL_UP || act == SHELF_ACT_VOL_DOWN ||
+           act == SHELF_ACT_SEEK_FWD || act == SHELF_ACT_SEEK_BACK;
 }
 
 static shelf_key_action_t avrcp_code_action(unsigned short code, shelf_key_t * key_out)
@@ -477,16 +476,15 @@ void shelf_keys_poll(uint32_t now_ms, void (*cb)(const shelf_key_event_t *, void
             emit_action(&g_cfg, g_cfg.tap[k], key, false, 0, cb, user);
         }
         if (s->held && !s->hold_fired && g_cfg.hold[k] != SHELF_ACT_NONE &&
-            now_ms >= s->next_repeat) {
+            (int32_t) (now_ms - s->next_repeat) >= 0) {
             s->hold_fired = true;
             emit_action(&g_cfg, g_cfg.hold[k], key, true, 0, cb, user);
             s->next_repeat = now_ms + s->repeat_ms;
-        } else if (s->held && s->hold_fired && g_cfg.hold[k] != SHELF_ACT_NONE &&
-                   s->repeat_ms > 0 && now_ms >= s->next_repeat &&
-                   g_cfg.hold[k] != SHELF_ACT_POWER_OFF &&
-                   g_cfg.hold[k] != SHELF_ACT_KEY_LOCK) {
+        } else if (s->held && s->hold_fired && !s->double_handled &&
+                   s->repeat_ms > 0 && action_is_repeatable(g_cfg.hold[k]) &&
+                   (int32_t) (now_ms - s->next_repeat) >= 0) {
             int repeat = 1;
-            while (now_ms >= s->next_repeat + s->repeat_ms && repeat < 8) {
+            while ((int32_t) (now_ms - (s->next_repeat + s->repeat_ms)) >= 0 && repeat < 8) {
                 repeat++;
                 s->next_repeat += s->repeat_ms;
             }

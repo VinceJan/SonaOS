@@ -479,8 +479,10 @@ static void queue_load_all_cb(lv_event_t * e)
     for (int i = 0; i < total; i++) idx[i] = i;
     if (shelf_audio_write_queue(idx, total) == 0) {
         shelf_audio_command("queue_load");
-        if (st.state == SHELF_AUDIO_STOPPED) shelf_audio_command("play");
-        else shelf_audio_command("play %d", st.track);
+        if (st.state == SHELF_AUDIO_STOPPED || st.track < 0 || st.track >= total)
+            shelf_audio_command("play");
+        else
+            shelf_audio_command("play %d", st.track);
         shelf_svc_invalidate_states();
     }
     free(idx);

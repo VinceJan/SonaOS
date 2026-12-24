@@ -398,6 +398,33 @@ void settings_request_page(int page, int dir)
     lv_async_call(switch_page_async, NULL);
 }
 
+void settings_push_page(int page)
+{
+    if (!g_settings.root || page == g_settings.page) return;
+    if (g_settings.back_depth < SETTINGS_BACK_STACK_MAX) {
+        g_settings.back_stack[g_settings.back_depth++] = g_settings.page;
+    } else {
+        memmove(&g_settings.back_stack[0], &g_settings.back_stack[1],
+                (SETTINGS_BACK_STACK_MAX - 1) * sizeof(g_settings.back_stack[0]));
+        g_settings.back_stack[SETTINGS_BACK_STACK_MAX - 1] = g_settings.page;
+    }
+    settings_request_page(page, +1);
+}
+
+void settings_pop_page(void)
+{
+    int target = PAGE_ROOT;
+    while (g_settings.back_depth > 0) {
+        int cand = g_settings.back_stack[--g_settings.back_depth];
+        if (cand != g_settings.page) {
+            target = cand;
+            break;
+        }
+    }
+    if (target == PAGE_ROOT) g_settings.back_depth = 0;
+    settings_request_page(target, -1);
+}
+
 void shelf_settings_request_subpage(const char * page_id)
 {
     if (!page_id || !page_id[0]) {
@@ -406,7 +433,7 @@ void shelf_settings_request_subpage(const char * page_id)
     }
     if (g_settings.root) {
         int target = resolve_subpage_id(page_id);
-        g_settings.back_page = PAGE_ROOT;
+        g_settings.back_depth = 0;
         g_requested_subpage[0] = '\0';
         settings_request_page(target, +1);
     } else {
@@ -422,31 +449,27 @@ static bool is_group_page(int page)
 static void back_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    int target = is_group_page(g_settings.page) ? PAGE_ROOT : g_settings.back_page;
-    settings_request_page(target, -1);
+    settings_pop_page();
 }
 
 static void row_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
     int page = (int) (intptr_t) lv_event_get_user_data(e);
-    g_settings.back_page = is_group_page(g_settings.page) ? g_settings.page : PAGE_ROOT;
-    settings_request_page(page, +1);
+    settings_push_page(page);
 }
 
 static void group_row_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
     int group = (int) (intptr_t) lv_event_get_user_data(e);
-    g_settings.back_page = PAGE_ROOT;
-    settings_request_page(PAGE_GROUP_AUDIO + group, +1);
+    settings_push_page(PAGE_GROUP_AUDIO + group);
 }
 
 static void root_theme_card_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    g_settings.back_page = PAGE_ROOT;
-    settings_request_page(PAGE_THEME, +1);
+    settings_push_page(PAGE_THEME);
 }
 
 void settings_build_header(const char * title_text, const char * subtitle_text)
@@ -813,8 +836,7 @@ static bool settings_back_handler(void)
         return true;
     }
     if (g_settings.page == PAGE_ROOT) return false;
-    int target = is_group_page(g_settings.page) ? PAGE_ROOT : g_settings.back_page;
-    settings_request_page(target, -1);
+    settings_pop_page();
     return true;
 }
 
@@ -826,7 +848,7 @@ static void app_settings_create(lv_obj_t * parent, const shelf_app_t * app)
     g_settings.page = PAGE_ROOT;
     g_settings.pending_page = -1;
     g_settings.pending_dir = 0;
-    g_settings.back_page = PAGE_ROOT;
+    g_settings.back_depth = 0;
     g_theme_rebuild_pending = false;
     clear_all_widget_ptrs();
     g_settings.last_refresh = lv_tick_get();
@@ -835,11 +857,11 @@ static void app_settings_create(lv_obj_t * parent, const shelf_app_t * app)
     if (svc_route && svc_route[0]) {
         g_settings.page = resolve_subpage_id(svc_route);
         g_requested_subpage[0] = '\0';
-        g_settings.back_page = PAGE_ROOT;
+        g_settings.back_depth = 0;
     } else if (g_requested_subpage[0]) {
         g_settings.page = resolve_subpage_id(g_requested_subpage);
         g_requested_subpage[0] = '\0';
-        g_settings.back_page = PAGE_ROOT;
+        g_settings.back_depth = 0;
     }
 
     shelf_svc_set_back_handler(settings_back_handler);
@@ -879,7 +901,7 @@ static void app_settings_tick(void)
     if (svc_route && svc_route[0] && g_settings.root) {
         int target = resolve_subpage_id(svc_route);
         if (target != g_settings.page) {
-            g_settings.back_page = PAGE_ROOT;
+            g_settings.back_depth = 0;
             settings_request_page(target, +1);
             return;
         }
@@ -915,7 +937,7 @@ void shelf_settings_preview_open(const char * page_id)
 {
     if (!g_settings.root) return;
     int target = resolve_subpage_id(page_id);
-    g_settings.back_page = PAGE_ROOT;
+    g_settings.back_depth = 0;
     rebuild_page_now(target, 0, 0);
 }
 #endif

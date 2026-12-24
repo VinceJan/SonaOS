@@ -128,14 +128,17 @@ void calculator_operator(calculator_t * c, char op)
         return;
     }
     if (is_op(last)) {
-        if (op == '-' && n >= 2 && is_op(c->expr[n - 2])) {
-            /* keep a unary minus after a binary operator: 5*-2 */
+        if (op == '-' && (last == '*' || last == '/')) {
+            /* keep a unary minus after a multiplicative operator: 5*-2 */
             if (n + 1 < sizeof(c->expr)) {
                 c->expr[n] = op;
                 c->expr[n + 1] = '\0';
             }
             return;
         }
+        if (last == '-' && (n == 1 || c->expr[n - 2] == '(' ||
+                            c->expr[n - 2] == '*' || c->expr[n - 2] == '/'))
+            return;
         c->expr[n - 1] = op;
         return;
     }
@@ -238,6 +241,14 @@ static double parse_primary(parser_t * ps)
         if (ch == '.' && !has_dot) { has_dot = true; ps->p++; continue; }
         break;
     }
+    if (has_digit && (*ps->p == 'e' || *ps->p == 'E')) {
+        const char * ep = ps->p + 1;
+        if (*ep == '+' || *ep == '-') ep++;
+        if (*ep >= '0' && *ep <= '9') {
+            while (*ep >= '0' && *ep <= '9') ep++;
+            ps->p = ep;
+        }
+    }
     if (!has_digit) {
         ps->error = true;
         return 0.0;
@@ -337,7 +348,7 @@ static bool evaluate(const char * expr, char * out, size_t out_size)
     }
     if (close > open) return false;
     int missing = open - close;
-    if (missing > 16) return false;
+    if (missing > 16 || n + (size_t) missing >= sizeof(padded)) return false;
     for (int i = 0; i < missing; i++) padded[n++] = ')';
     padded[n] = '\0';
 

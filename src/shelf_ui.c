@@ -1445,6 +1445,8 @@ static void run_target_action(int action)
     if (action == 0) shelf_audio_command("toggle");
     else if (action == 1) shelf_audio_command("next");
     else if (action == 2) shelf_audio_command("prev");
+    else return;
+    shelf_svc_invalidate_states();
 }
 
 static void ui_key_event_cb(const shelf_key_event_t * ev, void * user)
@@ -1821,7 +1823,7 @@ static void animate_cell_pos(lv_obj_t * obj, int to_x, int to_y)
 static void reorder_page(int page, int old_slot, int new_slot)
 {
     int count = g_page_count_cells[page];
-    if (count <= 0) return;
+    if (count <= 0 || old_slot < 0 || old_slot >= count) return;
     if (new_slot < 0) new_slot = 0;
     if (new_slot >= count) new_slot = count - 1;
     if (new_slot == old_slot) return;
@@ -1897,7 +1899,7 @@ static void cell_event_cb(lv_event_t * e)
 
     if (code == LV_EVENT_SHORT_CLICKED) {
         if (g_busy || g_dragging) return;
-        if (lv_tick_get() < g_suppress_click_until) return;
+        if ((int32_t) (lv_tick_get() - g_suppress_click_until) < 0) return;
         if (cell->app >= 0 && cell->app < g_app_count) start_open(cell, cell->app);
     } else if (code == LV_EVENT_LONG_PRESSED) {
         if (g_busy || g_dragging) return;
@@ -1988,8 +1990,9 @@ static void ui_timer_cb(lv_timer_t * t)
     shelf_otg_get_state(&ost);
     if (g_last_otg_count < 0) g_last_otg_count = ost.count;
     else if (ost.count != g_last_otg_count) {
+        int prev_count = g_last_otg_count;
         g_last_otg_count = ost.count;
-        show_toast(ost.count > 0 ? "USB 存储已挂载" : "USB 存储已移除", 2200);
+        show_toast(ost.count > prev_count ? "USB 存储已挂载" : "USB 存储已移除", 2200);
     }
     shelf_battery_state_t bst;
     shelf_battery_event_t bev;

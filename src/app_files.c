@@ -66,7 +66,7 @@ static file_entry_t *  g_entries;
 static int             g_entry_count;
 static bool            g_dir_truncated;
 
-static char            g_modal_path[600];
+static char            g_modal_path[800];
 static char            g_modal_mode; /* 'r' rename, 'd' delete, 'n' new folder, 'a' action sheet */
 static int             g_action_idx = -1;
 
@@ -419,7 +419,7 @@ static void modal_confirm_cb(lv_event_t * e)
         return;
     }
 
-    char target[800];
+    char target[1024];
     if (g_modal_mode == 'n') {
         snprintf(target, sizeof(target), "%s/%s", g_dir, name);
         if (mkdir(target, 0755) == 0) {
@@ -429,7 +429,7 @@ static void modal_confirm_cb(lv_event_t * e)
             return;
         }
     } else if (g_modal_mode == 'r') {
-        char parent_path[600];
+        char parent_path[800];
         snprintf(parent_path, sizeof(parent_path), "%s", g_modal_path);
         char * slash = strrchr(parent_path, '/');
         if (slash) {
@@ -897,6 +897,8 @@ static void app_tick(void)
         refresh_dir();
     } else if (access(g_dir, F_OK) != 0) {
         snprintf(g_dir, sizeof(g_dir), "%s", g_root);
+        refresh_dir();
+    } else if (strncmp(g_dir, "/card/USB", 9) == 0) {
         refresh_dir();
     }
 }

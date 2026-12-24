@@ -8,6 +8,7 @@
 #include "shelf_wifi.h"
 #include "misc/cache/instance/lv_image_cache.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,7 @@ static shelf_bt_state_t g_bt_ui;
 
 /* OTG subpage state */
 static shelf_switch_t g_otg_switch;
+static lv_obj_t * g_otg_rescan_btn;
 static lv_obj_t * g_otg_status_lbl;
 static lv_obj_t * g_otg_list;
 static uint32_t g_otg_sig;
@@ -62,7 +64,7 @@ static shelf_otg_state_t g_otg_ui;
 
 static void bt_free_art_pixels(void)
 {
-    if (g_bt_art_img) lv_image_set_src(g_bt_art_img, NULL);
+    if (g_bt_art_img && lv_obj_is_valid(g_bt_art_img)) lv_image_set_src(g_bt_art_img, NULL);
     if (g_bt_art_pixels) {
         lv_image_cache_drop(&g_bt_art_dsc);
         free(g_bt_art_pixels);
@@ -73,6 +75,9 @@ static void bt_free_art_pixels(void)
 
 void settings_connect_reset(void)
 {
+    g_bt_art_img = NULL;
+    bt_free_art_pixels();
+
     memset(&g_wifi_switch, 0, sizeof(g_wifi_switch));
     g_wifi_sub_lbl = NULL;
     g_wifi_status_lbl = NULL;
@@ -97,7 +102,6 @@ void settings_connect_reset(void)
     g_bt_now_title = NULL;
     g_bt_now_sub = NULL;
     g_bt_now_play_lbl = NULL;
-    g_bt_art_img = NULL;
     g_bt_art_ph = NULL;
     g_bt_scan_row = NULL;
     g_bt_scan_btn = NULL;
@@ -108,6 +112,7 @@ void settings_connect_reset(void)
     g_bt_sig = 0;
 
     memset(&g_otg_switch, 0, sizeof(g_otg_switch));
+    g_otg_rescan_btn = NULL;
     g_otg_status_lbl = NULL;
     g_otg_list = NULL;
     g_otg_sig = 0;
@@ -149,10 +154,27 @@ static void wifi_modal_cancel_cb(lv_event_t * e)
     wifi_close_modal();
 }
 
+static bool wifi_passphrase_valid(const char * pass)
+{
+    size_t len = strlen(pass);
+    if (len >= 8 && len <= 63) return true;
+    if (len == 64) {
+        for (size_t i = 0; i < 64; i++) {
+            if (!isxdigit((unsigned char) pass[i])) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void wifi_modal_connect_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
     const char * pass = g_wifi_modal_input ? lv_textarea_get_text(g_wifi_modal_input) : "";
+    if (pass && pass[0] && !wifi_passphrase_valid(pass)) {
+        shelf_svc_toast("密码长度需为 8~63 位字符（或 64 位十六进制）");
+        return;
+    }
     char ssid[33];
     snprintf(ssid, sizeof(ssid), "%s", g_wifi_pending_ssid);
     wifi_close_modal();
@@ -216,6 +238,7 @@ static void wifi_forget_cb(lv_event_t * e)
 static void wifi_ap_clicked_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (g_wifi_ui.busy) return;
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_wifi_ui.ap_count) return;
     const shelf_wifi_ap_t * ap = &g_wifi_ui.aps[idx];
@@ -244,13 +267,20 @@ static uint32_t wifi_calc_sig(const shelf_wifi_state_t * st)
 {
     uint32_t h = 2166136261u;
 #define WIFI_MIX(v) do { h ^= (uint32_t) (v); h *= 16777619u; } while (0)
-    WIFI_MIX(st->enabled); WIFI_MIX(st->associated); WIFI_MIX(st->busy);
-    WIFI_MIX(st->scanning); WIFI_MIX(st->ap_count); WIFI_MIX(st->saved_count);
+    WIFI_MIX(st->enabled); WIFI_MIX(st->associated); WIFI_MIX(st->connecting);
+    WIFI_MIX(st->busy); WIFI_MIX(st->scanning);
+    WIFI_MIX(st->ap_count); WIFI_MIX(st->saved_count);
     for (int i = 0; i < st->ap_count; i++) {
         for (const char * p = st->aps[i].ssid; *p; p++) WIFI_MIX((unsigned char) *p);
-        WIFI_MIX(st->aps[i].signal); WIFI_MIX(st->aps[i].secured); WIFI_MIX(st->aps[i].saved);
+        WIFI_MIX(st->aps[i].signal); WIFI_MIX(st->aps[i].secured);
+        WIFI_MIX(st->aps[i].saved); WIFI_MIX(st->aps[i].saved_id);
+    }
+    for (int s = 0; s < st->saved_count; s++) {
+        for (const char * p = st->saved[s].ssid; *p; p++) WIFI_MIX((unsigned char) *p);
+        WIFI_MIX(st->saved[s].id); WIFI_MIX(st->saved[s].current);
     }
     for (const char * p = st->ssid; *p; p++) WIFI_MIX((unsigned char) *p);
+    for (const char * p = st->ip; *p; p++) WIFI_MIX((unsigned char) *p);
 #undef WIFI_MIX
     return h;
 }
@@ -269,14 +299,23 @@ static void wifi_refresh_ui(bool force)
         settings_set_label_changed(g_wifi_sub_lbl,
                                    st.busy ? "处理中…" :
                                    st.associated ? "wlan0 · 已连接" :
+                                   st.connecting ? "wlan0 · 正在连接…" :
                                    st.enabled ? "wlan0 · 2.4G / 5G" : "wlan0 · 已关闭");
     }
     if (g_wifi_status_lbl) {
         char buf[160];
         if (st.associated) {
             const char * sig = st.signal >= 3 ? "强" : st.signal >= 1 ? "中" : "弱";
-            snprintf(buf, sizeof(buf), "已连接 %s · 信号%s%s%s",
-                     st.ssid, sig, st.ip[0] ? " · IP " : "", st.ip);
+            if (st.ip[0]) {
+                snprintf(buf, sizeof(buf), "已连接 %s · 信号%s · IP %s",
+                         st.ssid, sig, st.ip);
+            } else {
+                snprintf(buf, sizeof(buf), "已连接 %s · 信号%s · 正在获取 IP…",
+                         st.ssid, sig);
+            }
+        } else if (st.connecting) {
+            snprintf(buf, sizeof(buf), "%s",
+                     st.message[0] ? st.message : "正在连接 WiFi…");
         } else if (st.enabled) {
             snprintf(buf, sizeof(buf), "WiFi 已开启，未连接热点");
         } else {
@@ -377,7 +416,9 @@ static void wifi_refresh_ui(bool force)
         lv_obj_t * name = shelf_ui_label(row, st.saved[s].ssid, SHELF_FONT_BODY,
                                          SHELF_COL_ON_SURFACE_VARIANT);
         lv_obj_set_pos(name, 62, 13);
-        lv_obj_t * sl = shelf_ui_label(row, "已保存网络 · 当前不在范围内",
+        lv_obj_t * sl = shelf_ui_label(row,
+                                       st.saved[s].current ? "当前网络 · 不在扫描列表"
+                                                           : "已保存网络 · 当前不在范围内",
                                        SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
         lv_obj_set_pos(sl, 62, 39);
 
@@ -455,7 +496,10 @@ static void bt_dac_cb(lv_event_t * e)
     shelf_bt_state_t st;
     shelf_bt_get_state(&st);
     if (st.busy) return;
-    if (!st.dac_mode && !st.enabled) return;
+    if (!st.dac_mode && !st.enabled) {
+        shelf_svc_toast("请先开启蓝牙");
+        return;
+    }
     shelf_bt_set_dac_mode(!st.dac_mode);
 }
 
@@ -496,6 +540,7 @@ static void bt_scan_cb(lv_event_t * e)
 static void bt_dev_clicked_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (g_bt_ui.busy) return;
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_bt_ui.dev_count) return;
     shelf_bt_device_action(g_bt_ui.devs[idx].mac);
@@ -517,6 +562,7 @@ static void bt_remove_confirm_cb(lv_event_t * e)
 static void bt_dev_remove_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (g_bt_ui.busy) return;
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_bt_ui.dev_count) return;
     const shelf_bt_dev_t * d = &g_bt_ui.devs[idx];
@@ -539,8 +585,10 @@ static uint32_t bt_calc_sig(const shelf_bt_state_t * st)
     BT_MIX(st->dac_receiving); BT_MIX(st->dev_count);
     BT_MIX(st->transmit_enabled); BT_MIX(st->transmit_active);
     for (const char * p = st->conn_mac; *p; p++) BT_MIX((unsigned char) *p);
+    for (const char * p = st->conn_name; *p; p++) BT_MIX((unsigned char) *p);
     for (int i = 0; i < st->dev_count; i++) {
         for (const char * p = st->devs[i].mac; *p; p++) BT_MIX((unsigned char) *p);
+        for (const char * p = st->devs[i].name; *p; p++) BT_MIX((unsigned char) *p);
         BT_MIX(st->devs[i].paired); BT_MIX(st->devs[i].connected); BT_MIX(st->devs[i].rssi);
     }
 #undef BT_MIX
@@ -916,12 +964,16 @@ static void otg_toggle_cb(lv_event_t * e)
     lv_event_stop_bubbling(e);
     shelf_otg_state_t st;
     shelf_otg_get_state(&st);
+    if (st.busy) return;
     shelf_otg_set_enabled(!st.enabled);
 }
 
 static void otg_rescan_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    shelf_otg_state_t st;
+    shelf_otg_get_state(&st);
+    if (!st.enabled || st.busy) return;
     shelf_otg_rescan();
 }
 
@@ -929,10 +981,12 @@ static uint32_t otg_calc_sig(const shelf_otg_state_t * st)
 {
     uint32_t h = 2166136261u;
 #define OTG_MIX(v) do { h ^= (uint32_t) (v); h *= 16777619u; } while (0)
-    OTG_MIX(st->enabled); OTG_MIX(st->count);
+    OTG_MIX(st->enabled); OTG_MIX(st->busy); OTG_MIX(st->count);
     for (int i = 0; i < st->count; i++) {
         for (const char * p = st->drives[i].device; *p; p++) OTG_MIX((unsigned char) *p);
         for (const char * p = st->drives[i].mount; *p; p++) OTG_MIX((unsigned char) *p);
+        for (const char * p = st->drives[i].label; *p; p++) OTG_MIX((unsigned char) *p);
+        for (const char * p = st->drives[i].fstype; *p; p++) OTG_MIX((unsigned char) *p);
     }
 #undef OTG_MIX
     return h;
@@ -948,9 +1002,16 @@ static void otg_refresh_ui(bool force)
     if (force || shelf_ui_switch_get(&g_otg_switch) != st.enabled) {
         shelf_ui_switch_set(&g_otg_switch, st.enabled, !force);
     }
+    if (g_otg_rescan_btn) {
+        shelf_ui_set_disabled(g_otg_rescan_btn, !st.enabled || st.busy);
+    }
     if (g_otg_status_lbl) {
         char buf[160];
-        if (!st.enabled)
+        if (st.busy)
+            snprintf(buf, sizeof(buf), "处理中…");
+        else if (st.message[0])
+            snprintf(buf, sizeof(buf), "%s", st.message);
+        else if (!st.enabled)
             snprintf(buf, sizeof(buf), "OTG 外接存储已关闭");
         else if (st.count > 0)
             snprintf(buf, sizeof(buf), "已挂载 %d 个 USB 存储", st.count);
@@ -1022,8 +1083,8 @@ void settings_build_otg_page(void)
     shelf_ui_switch_create(&g_otg_switch, toggle, SHELF_CONTENT_W - 56 - 12, 11,
                            false, SHELF_COL_SECONDARY, otg_toggle_cb, NULL);
 
-    shelf_ui_button(g_settings.root, 20, 212, 146, 44, SHELF_BTN_FILLED, "refresh", "重新扫描",
-                    otg_rescan_cb, NULL);
+    g_otg_rescan_btn = shelf_ui_button(g_settings.root, 20, 212, 146, 44, SHELF_BTN_FILLED,
+                                       "refresh", "重新扫描", otg_rescan_cb, NULL);
 
     g_otg_status_lbl = shelf_ui_label(g_settings.root, "",
                                       SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_VARIANT);
@@ -1032,7 +1093,7 @@ void settings_build_otg_page(void)
     lv_label_set_long_mode(g_otg_status_lbl, LV_LABEL_LONG_DOT);
 
     lv_obj_t * hint = shelf_ui_label(g_settings.root,
-                                     "支持 FAT32 / exFAT。挂载后可在「文件」→ 存储卡中访问 USB 目录。",
+                                     "支持 FAT32 / exFAT / NTFS / ext4。挂载后可在「文件」→ 存储卡中访问 USB 目录。",
                                      SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(hint, 26, 268);
     lv_obj_set_size(hint, SHELF_CONTENT_W - 12, 38);

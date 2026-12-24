@@ -160,6 +160,18 @@ static void describe_rgb565(lv_image_dsc_t * dsc, uint16_t * pixels, int w, int 
 
 void music_cover_free_active(void)
 {
+    if (g_music.wps_cover_img && lv_obj_is_valid(g_music.wps_cover_img)) {
+        lv_obj_add_flag(g_music.wps_cover_img, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(g_music.wps_cover_img, NULL);
+    }
+    if (g_music.home_hero_img && lv_obj_is_valid(g_music.home_hero_img)) {
+        lv_obj_add_flag(g_music.home_hero_img, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(g_music.home_hero_img, NULL);
+    }
+    if (g_music.mini_cover_img && lv_obj_is_valid(g_music.mini_cover_img)) {
+        lv_obj_add_flag(g_music.mini_cover_img, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(g_music.mini_cover_img, NULL);
+    }
     if (g_music.cover_pixels) {
         lv_image_cache_drop(&g_music.cover_dsc);
         free(g_music.cover_pixels);
@@ -234,7 +246,7 @@ void music_cover_update(const char * track_path)
  * Each slot tracks bound (img, fallback) observers so eviction and app teardown
  * NEVER leave an lv_image pointing at freed pixel memory. */
 
-#define LRU_MAX_BINDINGS 6
+#define LRU_MAX_BINDINGS 16
 #define LRU_QUEUE_CAP    24
 #define LRU_NEG_CAP      48
 
@@ -340,7 +352,10 @@ static void lru_bind_slot(lru_slot_t * slot, lv_obj_t * img, lv_obj_t * fallback
         }
         if (free_idx < 0 && !slot->binds[b].img) free_idx = b;
     }
-    if (free_idx < 0) free_idx = 0; /* defensive fallback */
+    if (free_idx < 0) {
+        lru_detach_from_slot(slot, slot->binds[0].img, true);
+        free_idx = 0;
+    }
 
     if (slot->binds[free_idx].img != img) {
         lv_obj_remove_event_cb(img, lru_img_delete_cb);
@@ -482,6 +497,7 @@ void music_cover_lru_request(lv_obj_t * img, lv_obj_t * fallback, int track_idx)
     const char * path = g_music.tracks[track_idx].path;
     if (!path || !path[0]) {
         lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(img, NULL);
         if (fallback && lv_obj_is_valid(fallback))
             lv_obj_remove_flag(fallback, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -495,6 +511,7 @@ void music_cover_lru_request(lv_obj_t * img, lv_obj_t * fallback, int track_idx)
 
     /* Show fallback while queued or if known missing */
     lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_image_set_src(img, NULL);
     if (fallback && lv_obj_is_valid(fallback))
         lv_obj_remove_flag(fallback, LV_OBJ_FLAG_HIDDEN);
 
