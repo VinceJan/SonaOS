@@ -34,6 +34,8 @@
 #define GALLERY_POOL_SLOTS  (GALLERY_POOL_ROWS * GALLERY_COLS) /* 18 */
 #define GALLERY_LRU_CAP     24
 
+extern void shelf_ui_register_back_handler(bool (*fn)(void));
+
 typedef struct {
     char     path[GALLERY_PATH_MAX];
     int64_t  mtime;
@@ -144,8 +146,7 @@ static int item_cmp(const void * a, const void * b)
 {
     const gallery_item_t * x = (const gallery_item_t *) a;
     const gallery_item_t * y = (const gallery_item_t *) b;
-    if (x->mtime != y->mtime) return x->mtime > y->mtime ? -1 : 1;
-    return strcasecmp(x->path, y->path);
+    return shelf_gallery_path_cmp(x->path, y->path);
 }
 
 /* =================================================== Bounded 24-Slot LRU */
@@ -409,7 +410,7 @@ static void gallery_rebuild(void)
 
     if (g_subtitle) {
         char sub[64];
-        if (g_count == 0) snprintf(sub, sizeof(sub), "暂无照片");
+        if (g_count == 0) snprintf(sub, sizeof(sub), "本地相册");
         else snprintf(sub, sizeof(sub), "%d 张照片", g_count);
         lv_label_set_text(g_subtitle, sub);
     }
@@ -473,6 +474,11 @@ static void viewer_changed_cb(void * ud)
 {
     (void) ud;
     if (g_parent && g_grid) gallery_rebuild();
+}
+
+static bool gallery_back_handler(void)
+{
+    return shelf_gallery_handle_back();
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
@@ -539,6 +545,7 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
 
     shelf_gallery_set_change_cb(viewer_changed_cb, NULL);
+    shelf_ui_register_back_handler(gallery_back_handler);
     gallery_rebuild();
     g_timer = lv_timer_create(gallery_timer_cb, 30, NULL);
 }
@@ -549,6 +556,7 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
+    shelf_ui_register_back_handler(NULL);
     shelf_gallery_set_change_cb(NULL, NULL);
     shelf_gallery_close_viewer();
     if (g_timer) {

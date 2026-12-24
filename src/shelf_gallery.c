@@ -9,12 +9,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define VIEW_MAX_IMAGES 240
 #define VIEW_PATH_MAX   768
+
+extern void shelf_ui_show_toast(const char * msg);
 
 static lv_obj_t * g_view_root;
 static lv_obj_t * g_view_top;
@@ -69,6 +72,81 @@ static void format_mtime(const char * path, char * out, size_t cap)
     snprintf(out, cap, "%04d-%02d-%02d %02d:%02d",
              tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
              tmv.tm_hour, tmv.tm_min);
+}
+
+int shelf_gallery_path_cmp(const char * a, const char * b)
+{
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    return strcasecmp(a, b);
+}
+
+static int view_path_qsort_cmp(const void * a, const void * b)
+{
+    return shelf_gallery_path_cmp((const char *) a, (const char *) b);
+}
+
+static void format_friendly_path(const char * path, char * out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    if (!path || !path[0]) {
+        out[0] = '\0';
+        return;
+    }
+
+    char normalized[VIEW_PATH_MAX];
+    const char * rel = NULL;
+    const char * root = shelf_root();
+    if (strncmp(path, "/card/", 6) == 0) {
+        rel = path + 6;
+    } else if (strcmp(path, "/card") == 0) {
+        rel = "";
+    } else if (root && root[0]) {
+        size_t rlen = strlen(root);
+        if (strncmp(path, root, rlen) == 0 && (path[rlen] == '/' || path[rlen] == '\0')) {
+            rel = path[rlen] == '/' ? path + rlen + 1 : "";
+        }
+    }
+    if (!rel) {
+        static const char * const known_roots[] = {
+            "/tmp/shelf_preview_root/",
+            "/r1fw/work/shelf_card/",
+        };
+        for (size_t i = 0; i < sizeof(known_roots) / sizeof(known_roots[0]); i++) {
+            size_t len = strlen(known_roots[i]);
+            if (strncmp(path, known_roots[i], len) == 0) {
+                rel = path + len;
+                break;
+            }
+        }
+    }
+
+    if (rel) {
+        if (rel[0]) snprintf(normalized, sizeof(normalized), "存储卡/%s", rel);
+        else snprintf(normalized, sizeof(normalized), "存储卡");
+    } else {
+        snprintf(normalized, sizeof(normalized), "%s", path);
+    }
+
+    /* Preserve filename by middle-eliding long paths so the end is never chopped off. */
+    if (strlen(normalized) <= 44) {
+        snprintf(out, cap, "%s", normalized);
+        return;
+    }
+    const char * last_slash = strrchr(normalized, '/');
+    if (!last_slash || !last_slash[1]) {
+        snprintf(out, cap, "%s", normalized);
+        return;
+    }
+    const char * filename = last_slash + 1;
+    const char * first_slash = strchr(normalized, '/');
+    if (first_slash && first_slash < last_slash) {
+        size_t head_len = (size_t) (first_slash - normalized);
+        snprintf(out, cap, "%.*s/…/%s", (int) head_len, normalized, filename);
+    } else {
+        snprintf(out, cap, "…/%s", filename);
+    }
 }
 
 static void view_free_image(void)
@@ -143,8 +221,14 @@ static void show_info_sheet(const char * path, const shelf_image_info_t * info, 
              info ? shelf_image_format_name(info->format) : "未知",
              (info && info->progressive) ? "（渐进式）" : "");
 
+    char path_str[VIEW_PATH_MAX];
+    format_friendly_path(path, path_str, sizeof(path_str));
+
+    bool show_warn = (!ok || note_str[0] != '\0');
+    int sheet_h = show_warn ? 444 : 396;
+
     lv_obj_t * card = NULL;
-    g_view_info = shelf_ui_bottom_sheet(g_view_root, 444, true,
+    g_view_info = shelf_ui_bottom_sheet(g_view_root, sheet_h, true,
                                         "图片信息", base, info_close_cb, &card);
     if (!card) return;
 
@@ -152,7 +236,7 @@ static void show_info_sheet(const char * path, const shelf_image_info_t * info, 
         "尺寸", "格式", "文件大小", "修改日期", "方向", "路径"
     };
     const char * vals[6] = {
-        dims_str, fmt_str, size_str, date_str, orient_str, path ? path : ""
+        dims_str, fmt_str, size_str, date_str, orient_str, path_str
     };
 
     const int row_h = 46;
@@ -176,13 +260,13 @@ static void show_info_sheet(const char * path, const shelf_image_info_t * info, 
         }
     }
 
-    /* Compact decode status chip at bottom of sheet */
-    int chip_y = base_y + 6 * row_h + 14;
-    uint32_t chip_bg = ok ? 0x1D3329 : 0x3D2020;
-    uint32_t chip_fg = ok ? 0x8DE0B2 : 0xF5A4A4;
-    const char * status_txt = note_str[0] ? note_str : (ok ? "解析正常" : "此图片无法解码");
-    lv_obj_t * badge = shelf_ui_badge(card, status_txt, chip_bg, chip_fg);
-    lv_obj_set_pos(badge, SHELF_MARGIN_X, chip_y);
+    /* Show decode warning badge only when decoding actually failed or reported an issue. */
+    if (show_warn) {
+        int chip_y = base_y + 6 * row_h + 14;
+        const char * status_txt = note_str[0] ? note_str : "此图片无法解码";
+        lv_obj_t * badge = shelf_ui_badge(card, status_txt, 0x3D2020, 0xF5A4A4);
+        lv_obj_set_pos(badge, SHELF_MARGIN_X, chip_y);
+    }
 }
 
 static void view_info_cb(lv_event_t * e)
@@ -239,9 +323,11 @@ static void delete_confirm_cb(lv_event_t * e)
     snprintf(target, sizeof(target), "%s", g_view_paths[g_view_index]);
     if (unlink(target) != 0) {
         shelf_log("gallery: failed to delete %s", target);
+        shelf_ui_show_toast("删除照片失败");
         return;
     }
     shelf_log("gallery: deleted %s", target);
+    shelf_ui_show_toast("已删除照片");
 
     for (int i = g_view_index; i + 1 < g_view_count; i++) {
         memcpy(g_view_paths[i], g_view_paths[i + 1], VIEW_PATH_MAX);
@@ -414,13 +500,14 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
     if (index >= count) index = count - 1;
     g_view_paths = (char (*)[VIEW_PATH_MAX]) calloc((size_t) count, VIEW_PATH_MAX);
     if (!g_view_paths) return;
-    int wanted = index;
-    int mapped = -1;
+    char wanted_path[VIEW_PATH_MAX] = "";
+    if (paths[index]) {
+        snprintf(wanted_path, sizeof(wanted_path), "%s", paths[index]);
+    }
     for (int i = 0; i < count; i++) {
         if (!paths[i]) continue;
         if (snprintf(g_view_paths[g_view_count], VIEW_PATH_MAX, "%s", paths[i]) >= VIEW_PATH_MAX)
             continue;
-        if (i == wanted) mapped = g_view_count;
         g_view_count++;
     }
     if (g_view_count == 0) {
@@ -428,8 +515,19 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
         g_view_paths = NULL;
         return;
     }
-    if (mapped < 0) mapped = 0;
-    if (mapped >= g_view_count) mapped = g_view_count - 1;
+    /* Deterministic path sort matching Gallery grid so tile #N always opens as N / total. */
+    if (g_view_count > 1) {
+        qsort(g_view_paths, (size_t) g_view_count, VIEW_PATH_MAX, view_path_qsort_cmp);
+    }
+    int mapped = 0;
+    if (wanted_path[0]) {
+        for (int i = 0; i < g_view_count; i++) {
+            if (strcmp(g_view_paths[i], wanted_path) == 0) {
+                mapped = i;
+                break;
+            }
+        }
+    }
     g_view_index = mapped;
 
     /* Solid Warm Obsidian (#141312) immersion backdrop — zero banding */
@@ -518,7 +616,7 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
     lv_obj_set_width(g_view_meta, 320);
 
     lv_obj_t * hint = shelf_ui_label(g_view_bottom, "左右滑动切换 · 点击隐藏",
-                                     SHELF_FONT_CAPTION, SHELF_DARK_ON_MUTED);
+                                     SHELF_FONT_CAPTION, 0xA8A39A);
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(hint, 80, 48);
     lv_obj_set_width(hint, 320);
@@ -531,6 +629,21 @@ void shelf_gallery_open_viewer(const char * const * paths, int count, int index)
 bool shelf_gallery_viewer_is_open(void)
 {
     return g_view_root != NULL;
+}
+
+bool shelf_gallery_handle_back(void)
+{
+    if (!g_view_root) return false;
+    if (g_view_confirm) {
+        close_delete_confirm();
+        return true;
+    }
+    if (g_view_info) {
+        close_info_sheet();
+        return true;
+    }
+    view_close_internal();
+    return true;
 }
 
 void shelf_gallery_close_viewer(void)

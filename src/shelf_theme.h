@@ -56,6 +56,11 @@
 #define SHELF_COL_CAT_MEDIA_FG          0xB8522E
 #define SHELF_COL_CAT_MEDIA_BG          0xFAEBE5
 
+/* Pre-mixed opaque selection row tints (LV_OPA_COVER avoids LVGL RGB565 corner-clip seams) */
+#define SHELF_COL_ROW_SEL_WARM          0xFDF2EE  /* Subtle Terracotta tint on Porcelain */
+#define SHELF_COL_ROW_SEL_TEAL          0xECF6F4  /* Subtle Acoustic Teal tint on Porcelain */
+#define SHELF_COL_ROW_SEL_STONE         0xF1EFEA  /* Subtle Warm Stone tint on Porcelain */
+
 /* ---------------- 2. Warm Obsidian Immersion Palette ---------------- */
 #define SHELF_DARK_CANVAS               0x141312  /* Solid Warm Obsidian (zero banding) */
 #define SHELF_DARK_SURFACE_LOW          0x1D1B19  /* Dark cards, lyrics panel, EXIF sheet */

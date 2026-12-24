@@ -4,15 +4,76 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Compact 10-column mobile QWERTY deck on 480x800 (3-inch display):
+ * - 44px toolbar (Lang toggle + Pinyin candidates + single keyboard_hide btn)
+ * - 4 rows x 62px key height, 43-45px key width, zero duplicate hide icons */
 #define IME_W 480
-#define IME_H 438
+#define IME_H 336
 #define IME_Y (SHELF_H - IME_H)
 #define BAR_Y 8
-#define BAR_H 48
-#define KB_X  12
-#define KB_Y  62
-#define KB_W  (IME_W - 24)
-#define KB_H  (IME_H - KB_Y - 10)
+#define BAR_H 44
+#define KB_X  6
+#define KB_Y  58
+#define KB_W  (IME_W - 12)
+#define KB_H  (IME_H - KB_Y - 12)
+
+#define KB_H_SPACER (LV_BUTTONMATRIX_CTRL_HIDDEN | 1)
+#define KB_NR(w)    (LV_BUTTONMATRIX_CTRL_NO_REPEAT | (w))
+#define KB_CHK(w)   (LV_BUTTONMATRIX_CTRL_NO_REPEAT | LV_BUTTONMATRIX_CTRL_CHECKED | (w))
+
+/* Row 1: 10 keys (~43px)
+ * Row 2: 9 keys (~44px), gently inset via 1-unit hidden side spacers
+ * Row 3: Shift + 7 keys + Backspace (9 keys)
+ * Row 4: 123, comma, Spacebar, period, Confirm (5 keys, no duplicate hide) */
+static const char * const g_kb_map_en_lc[] = {
+    "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+    " ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
+    LV_SYMBOL_UP, "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, "\n",
+    "123", ",", "Space", ".", "确认", ""
+};
+
+static const lv_buttonmatrix_ctrl_t g_kb_ctrl_lc[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    KB_H_SPACER, 3, 3, 3, 3, 3, 3, 3, 3, 3, KB_H_SPACER,
+    KB_NR(3), 2, 2, 2, 2, 2, 2, 2, 3,
+    KB_NR(3), 2, 7, 2, KB_CHK(3)
+};
+
+static const char * const g_kb_map_en_uc[] = {
+    "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+    " ", "A", "S", "D", "F", "G", "H", "J", "K", "L", " ", "\n",
+    LV_SYMBOL_UP, "Z", "X", "C", "V", "B", "N", "M", LV_SYMBOL_BACKSPACE, "\n",
+    "123", ",", "Space", ".", "确认", ""
+};
+
+static const lv_buttonmatrix_ctrl_t g_kb_ctrl_uc[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    KB_H_SPACER, 3, 3, 3, 3, 3, 3, 3, 3, 3, KB_H_SPACER,
+    KB_CHK(3), 2, 2, 2, 2, 2, 2, 2, 3,
+    KB_NR(3), 2, 7, 2, KB_CHK(3)
+};
+
+static const char * const g_kb_map_cn_lc[] = {
+    "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+    " ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
+    LV_SYMBOL_UP, "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, "\n",
+    "123", "，", "空格", "。", "确认", ""
+};
+
+/* Dedicated 10-column Numbers & Symbols layer */
+static const char * const g_kb_map_spec[] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+    "-", "_", ":", "/", "@", "#", "$", "%", "&", "*", "\n",
+    "(", ")", "+", "=", "?", "!", "'", LV_SYMBOL_NEW_LINE, LV_SYMBOL_BACKSPACE, "\n",
+    "abc", ",", "Space", ".", "确认", ""
+};
+
+static const lv_buttonmatrix_ctrl_t g_kb_ctrl_spec[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, KB_NR(2), 3,
+    KB_NR(3), 2, 7, 2, KB_CHK(3)
+};
 
 static lv_obj_t * g_root;
 static lv_obj_t * g_kb_en;
@@ -27,7 +88,102 @@ static lv_obj_t * g_target;
 static bool g_cn;
 static bool g_open;
 static bool g_animating;
+static bool g_ime_clearing;
+static bool g_cn_composing;
+static int g_cand_page;
+static char g_cand_first[8];
 static lv_pinyin_dict_t * g_custom_dict;
+static shelf_ime_vis_cb_t g_vis_cb;
+
+static void notify_vis_cb(bool open)
+{
+    shelf_ime_vis_cb_t cb = g_vis_cb;
+    if (cb) cb(open, open ? IME_H : 0);
+}
+
+static bool cand_slot_has_text(const char * txt)
+{
+    if (!txt || txt[0] == '\0') return false;
+    if (txt[0] == ' ' && txt[1] == '\0') return false;
+    return true;
+}
+
+static void sync_cand_visibility(bool hide_next_override)
+{
+    if (!g_cand_panel) return;
+    int filled = 0;
+    for (uint32_t i = 1; i <= LV_IME_PINYIN_CAND_TEXT_NUM; i++) {
+        const char * txt = lv_buttonmatrix_get_button_text(g_cand_panel, i);
+        if (cand_slot_has_text(txt)) {
+            lv_buttonmatrix_clear_button_ctrl(g_cand_panel, i, LV_BUTTONMATRIX_CTRL_HIDDEN);
+            filled++;
+        } else {
+            lv_buttonmatrix_set_button_ctrl(g_cand_panel, i, LV_BUTTONMATRIX_CTRL_HIDDEN);
+        }
+    }
+
+    const char * first = lv_buttonmatrix_get_button_text(g_cand_panel, 1);
+    if (cand_slot_has_text(first)) {
+        snprintf(g_cand_first, sizeof(g_cand_first), "%s", first);
+    } else {
+        g_cand_first[0] = '\0';
+    }
+
+    /* Hide "<" on page 0; hide ">" when page is not full or at end */
+    if (g_cand_page <= 0) {
+        lv_buttonmatrix_set_button_ctrl(g_cand_panel, 0, LV_BUTTONMATRIX_CTRL_HIDDEN);
+    } else {
+        lv_buttonmatrix_clear_button_ctrl(g_cand_panel, 0, LV_BUTTONMATRIX_CTRL_HIDDEN);
+    }
+    if (hide_next_override || filled < LV_IME_PINYIN_CAND_TEXT_NUM) {
+        lv_buttonmatrix_set_button_ctrl(g_cand_panel, LV_IME_PINYIN_CAND_TEXT_NUM + 1,
+                                        LV_BUTTONMATRIX_CTRL_HIDDEN);
+    } else {
+        lv_buttonmatrix_clear_button_ctrl(g_cand_panel, LV_IME_PINYIN_CAND_TEXT_NUM + 1,
+                                          LV_BUTTONMATRIX_CTRL_HIDDEN);
+    }
+
+    if (filled == 0) {
+        lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_invalidate(g_cand_panel);
+}
+
+static void reset_pinyin_ime(void)
+{
+    g_cand_page = 0;
+    g_cand_first[0] = '\0';
+    if (!g_kb_cn || !g_ime) return;
+    if (g_cn_composing) {
+        lv_keyboard_mode_t prev = lv_keyboard_get_mode(g_kb_cn);
+        g_ime_clearing = true;
+        if (prev != LV_KEYBOARD_MODE_SPECIAL) {
+            lv_keyboard_set_mode(g_kb_cn, LV_KEYBOARD_MODE_SPECIAL);
+        }
+        const char * const * map = lv_buttonmatrix_get_map(g_kb_cn);
+        if (map) {
+            uint32_t btn_i = 0;
+            for (uint32_t m = 0; map[m] && map[m][0] != '\0'; m++) {
+                if (strcmp(map[m], "\n") == 0) continue;
+                if (strcmp(map[m], "abc") == 0) {
+                    lv_buttonmatrix_set_selected_button(g_kb_cn, btn_i);
+                    lv_obj_send_event(g_kb_cn, LV_EVENT_VALUE_CHANGED, NULL);
+                    break;
+                }
+                btn_i++;
+            }
+        }
+        if (prev != LV_KEYBOARD_MODE_SPECIAL) {
+            lv_keyboard_set_mode(g_kb_cn, prev);
+        }
+        g_ime_clearing = false;
+        g_cn_composing = false;
+    }
+    if (g_cand_panel) {
+        lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
+        sync_cand_visibility(false);
+    }
+}
 
 static void style_keyboard(lv_obj_t * kb)
 {
@@ -41,7 +197,7 @@ static void style_keyboard(lv_obj_t * kb)
     lv_obj_set_style_border_width(kb, 0, 0);
     lv_obj_set_style_pad_all(kb, 0, 0);
     lv_obj_set_style_pad_row(kb, 6, 0);
-    lv_obj_set_style_pad_column(kb, 5, 0);
+    lv_obj_set_style_pad_column(kb, 4, 0);
 
     lv_font_t * key_font = g_font_18 ? g_font_18 : (g_font_14 ? g_font_14 : SHELF_FONT_BODY);
     if (key_font) lv_obj_set_style_text_font(kb, key_font, LV_PART_ITEMS);
@@ -51,6 +207,15 @@ static void style_keyboard(lv_obj_t * kb)
     lv_obj_set_style_radius(kb, 10, LV_PART_ITEMS);
     lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
     lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), LV_PART_ITEMS);
+
+    /* Checked keys (Confirm CTA & active Shift) use tonal Acoustic Terracotta */
+    lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
+                              LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
+                                LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_PRIMARY),
+                                  LV_PART_ITEMS | LV_STATE_CHECKED);
+
     lv_obj_set_style_bg_color(kb, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER),
                               LV_PART_ITEMS | LV_STATE_PRESSED);
     lv_obj_set_style_text_color(kb, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
@@ -58,7 +223,133 @@ static void style_keyboard(lv_obj_t * kb)
     lv_obj_set_style_border_color(kb, lv_color_hex(SHELF_COL_PRIMARY),
                                   LV_PART_ITEMS | LV_STATE_PRESSED);
     lv_keyboard_set_popovers(kb, false);
-    lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+}
+
+static void shelf_kb_pre_event_cb(lv_event_t * e)
+{
+    if (g_ime_clearing) return;
+    lv_obj_t * kb = lv_event_get_current_target(e);
+    uint32_t btn_id = lv_buttonmatrix_get_selected_button(kb);
+    if (btn_id == LV_BUTTONMATRIX_BUTTON_NONE) return;
+
+    const char * txt = lv_buttonmatrix_get_button_text(kb, btn_id);
+    if (!txt || !txt[0]) return;
+
+    bool is_cn = (kb == g_kb_cn);
+
+    if (strcmp(txt, "123") == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_SPECIAL);
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    if (strcmp(txt, "abc") == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_keyboard_set_mode(kb, is_cn ? LV_KEYBOARD_MODE_USER_1 : LV_KEYBOARD_MODE_TEXT_LOWER);
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    if (strcmp(txt, LV_SYMBOL_UP) == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_keyboard_mode_t cur = lv_keyboard_get_mode(kb);
+        if (cur == LV_KEYBOARD_MODE_TEXT_UPPER) {
+            lv_keyboard_set_mode(kb, is_cn ? LV_KEYBOARD_MODE_USER_1 : LV_KEYBOARD_MODE_TEXT_LOWER);
+        } else {
+            lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+        }
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    if (strcmp(txt, "确认") == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_obj_t * ta = lv_keyboard_get_textarea(kb);
+        lv_event_stop_processing(e);
+        lv_result_t res = lv_obj_send_event(kb, LV_EVENT_READY, NULL);
+        if (res == LV_RESULT_OK && ta && lv_obj_is_valid(ta)) {
+            lv_obj_send_event(ta, LV_EVENT_READY, NULL);
+        }
+        return;
+    }
+
+    lv_obj_t * ta = lv_keyboard_get_textarea(kb);
+    if (!ta || !lv_obj_is_valid(ta)) {
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    if (strcmp(txt, LV_SYMBOL_BACKSPACE) == 0) {
+        lv_textarea_delete_char(ta);
+        if (is_cn) g_cand_page = 0;
+        /* Allow lv_ime_pinyin_kb_event to update pinyin buffer & candidates */
+        return;
+    }
+
+    if (strcmp(txt, LV_SYMBOL_NEW_LINE) == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_textarea_add_char(ta, '\n');
+        if (lv_textarea_get_one_line(ta)) {
+            lv_obj_send_event(ta, LV_EVENT_READY, NULL);
+        }
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    if (strcmp(txt, "Space") == 0 || strcmp(txt, "空格") == 0) {
+        if (is_cn) reset_pinyin_ime();
+        lv_textarea_add_char(ta, ' ');
+        lv_event_stop_processing(e);
+        return;
+    }
+
+    /* Regular character (letter, digit, punctuation) */
+    if (is_cn) {
+        bool is_pinyin_letter = (txt[0] >= 'a' && txt[0] <= 'z' && txt[1] == '\0');
+        if (!is_pinyin_letter) {
+            reset_pinyin_ime();
+            lv_textarea_add_text(ta, txt);
+            lv_event_stop_processing(e);
+            return;
+        }
+        g_cn_composing = true;
+        g_cand_page = 0;
+    }
+    lv_textarea_add_text(ta, txt);
+}
+
+static void shelf_kb_cn_post_event_cb(lv_event_t * e)
+{
+    (void) e;
+    if (g_ime_clearing) return;
+    if (g_cand_panel && !lv_obj_has_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN)) {
+        sync_cand_visibility(false);
+    }
+}
+
+static void cand_post_event_cb(lv_event_t * e)
+{
+    lv_obj_t * cp = lv_event_get_current_target(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(cp);
+    if (id == 0) {
+        if (g_cand_page > 0) g_cand_page--;
+        sync_cand_visibility(false);
+    } else if (id == (LV_IME_PINYIN_CAND_TEXT_NUM + 1)) {
+        const char * now_first = lv_buttonmatrix_get_button_text(cp, 1);
+        bool moved = cand_slot_has_text(now_first) && strcmp(now_first, g_cand_first) != 0;
+        if (moved) {
+            g_cand_page++;
+            sync_cand_visibility(false);
+        } else {
+            sync_cand_visibility(true);
+        }
+    } else if (id != LV_BUTTONMATRIX_BUTTON_NONE) {
+        /* A candidate was committed */
+        g_cand_page = 0;
+        g_cn_composing = false;
+        sync_cand_visibility(false);
+    }
 }
 
 static void update_lang_button(void)
@@ -100,14 +391,23 @@ static void apply_keyboard_target(lv_obj_t * ta)
 
 static void switch_language(bool cn)
 {
+    if (g_cn != cn) reset_pinyin_ime();
     g_cn = cn;
     if (g_kb_en) {
-        if (cn) lv_obj_add_flag(g_kb_en, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_remove_flag(g_kb_en, LV_OBJ_FLAG_HIDDEN);
+        if (cn) {
+            lv_obj_add_flag(g_kb_en, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_keyboard_set_mode(g_kb_en, LV_KEYBOARD_MODE_TEXT_LOWER);
+            lv_obj_remove_flag(g_kb_en, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (g_kb_cn) {
-        if (cn) lv_obj_remove_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
+        if (cn) {
+            lv_keyboard_set_mode(g_kb_cn, LV_KEYBOARD_MODE_USER_1);
+            lv_obj_remove_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (!cn && g_cand_panel) lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
     if (g_target) apply_keyboard_target(g_target);
@@ -120,6 +420,7 @@ void shelf_ime_show(lv_obj_t * textarea)
     if (!textarea) textarea = g_target;
     if (!textarea || !lv_obj_is_valid(textarea)) return;
     bool was_open = g_open;
+    if (g_target != textarea) reset_pinyin_ime();
     g_target = textarea;
     apply_keyboard_target(textarea);
     lv_obj_remove_flag(g_root, LV_OBJ_FLAG_HIDDEN);
@@ -134,22 +435,36 @@ void shelf_ime_show(lv_obj_t * textarea)
     } else {
         lv_obj_set_y(g_root, IME_Y);
     }
+    notify_vis_cb(true);
 }
 
 void shelf_ime_hide(void)
 {
     if (!g_root) return;
+    bool was_open = g_open;
+    reset_pinyin_ime();
     g_open = false;
     if (g_cand_panel) lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
     if (g_kb_en) lv_keyboard_set_textarea(g_kb_en, NULL);
     if (g_kb_cn) lv_keyboard_set_textarea(g_kb_cn, NULL);
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
     g_target = NULL;
+    if (was_open) notify_vis_cb(false);
 }
 
 bool shelf_ime_is_open(void)
 {
     return g_open;
+}
+
+int shelf_ime_panel_height(void)
+{
+    return g_open ? IME_H : 0;
+}
+
+void shelf_ime_set_vis_cb(shelf_ime_vis_cb_t cb)
+{
+    g_vis_cb = cb;
 }
 
 lv_obj_t * shelf_ime_target(void)
@@ -175,7 +490,8 @@ void shelf_ime_preview_type(const char * letters)
     for (const char * p = letters; *p; p++) {
         for (uint32_t i = 0; i < 48; i++) {
             const char * txt = lv_buttonmatrix_get_button_text(g_kb_cn, i);
-            if (!txt || txt[0] != *p || txt[1] != '\0') continue;
+            if (!txt) break;
+            if (txt[0] != *p || txt[1] != '\0') continue;
             lv_buttonmatrix_set_selected_button(g_kb_cn, i);
             lv_obj_send_event(g_kb_cn, LV_EVENT_VALUE_CHANGED, NULL);
             break;
@@ -256,11 +572,11 @@ void shelf_ime_init(void)
     lv_obj_set_style_border_color(g_root, lv_color_hex(SHELF_COL_OUTLINE), 0);
     lv_obj_set_style_border_opa(g_root, LV_OPA_COVER, 0);
 
-    /* 48px Toolbar with >=44px hit targets */
+    /* 44px Toolbar with >=44px hit targets and single keyboard_hide button */
     lv_obj_t * bar = shelf_ui_box(g_root, 0, BAR_Y, IME_W, BAR_H);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
-    g_lang_btn = shelf_ui_box(bar, 12, 2, 64, 44);
+    g_lang_btn = shelf_ui_box(bar, 8, 0, 64, 44);
     lv_obj_add_flag(g_lang_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_lang_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_set_style_radius(g_lang_btn, 14, 0);
@@ -269,7 +585,7 @@ void shelf_ime_init(void)
     g_lang_label = shelf_ui_label(g_lang_btn, "英", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_obj_center(g_lang_label);
 
-    g_cand_host = shelf_ui_box(bar, 84, 2, 316, 44);
+    g_cand_host = shelf_ui_box(bar, 78, 0, 330, 44);
     lv_obj_clear_flag(g_cand_host, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(g_cand_host, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
     lv_obj_set_style_bg_opa(g_cand_host, LV_OPA_COVER, 0);
@@ -277,7 +593,7 @@ void shelf_ime_init(void)
     lv_obj_set_style_border_width(g_cand_host, 1, 0);
     lv_obj_set_style_border_color(g_cand_host, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
 
-    g_hide_btn = shelf_ui_box(bar, 408, 2, 60, 44);
+    g_hide_btn = shelf_ui_box(bar, 414, 0, 58, 44);
     lv_obj_add_flag(g_hide_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_hide_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_set_style_bg_color(g_hide_btn, lv_color_hex(SHELF_COL_SURFACE_CARD), 0);
@@ -287,19 +603,28 @@ void shelf_ime_init(void)
     lv_obj_set_style_border_color(g_hide_btn, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), 0);
     lv_obj_add_style(g_hide_btn, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
     lv_obj_add_event_cb(g_hide_btn, hide_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_t * hi = shelf_ui_icon(g_hide_btn, "keyboard_hide", 18, 10, 24,
+    lv_obj_t * hi = shelf_ui_icon(g_hide_btn, "keyboard_hide", 0, 0, 24,
                                   SHELF_COL_ON_SURFACE_VARIANT);
     lv_obj_center(hi);
 
-    /* English keyboard */
+    /* English 10-column mobile keyboard */
     g_kb_en = lv_keyboard_create(g_root);
+    lv_obj_remove_event_cb(g_kb_en, lv_keyboard_def_event_cb);
+    lv_keyboard_set_map(g_kb_en, LV_KEYBOARD_MODE_TEXT_LOWER, g_kb_map_en_lc, g_kb_ctrl_lc);
+    lv_keyboard_set_map(g_kb_en, LV_KEYBOARD_MODE_TEXT_UPPER, g_kb_map_en_uc, g_kb_ctrl_uc);
+    lv_keyboard_set_map(g_kb_en, LV_KEYBOARD_MODE_SPECIAL, g_kb_map_spec, g_kb_ctrl_spec);
+    lv_keyboard_set_map(g_kb_en, LV_KEYBOARD_MODE_USER_1, g_kb_map_cn_lc, g_kb_ctrl_lc);
     style_keyboard(g_kb_en);
+    lv_obj_add_event_cb(g_kb_en, shelf_kb_pre_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(g_kb_en, kb_done_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(g_kb_en, kb_done_cb, LV_EVENT_CANCEL, NULL);
 
-    /* Chinese keyboard + LVGL pinyin IME */
+    /* Chinese 10-column mobile keyboard + LVGL pinyin IME */
     g_kb_cn = lv_keyboard_create(g_root);
+    lv_obj_remove_event_cb(g_kb_cn, lv_keyboard_def_event_cb);
     style_keyboard(g_kb_cn);
+    lv_keyboard_set_mode(g_kb_cn, LV_KEYBOARD_MODE_USER_1);
+    lv_obj_add_event_cb(g_kb_cn, shelf_kb_pre_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(g_kb_cn, kb_done_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(g_kb_cn, kb_done_cb, LV_EVENT_CANCEL, NULL);
     lv_obj_add_flag(g_kb_cn, LV_OBJ_FLAG_HIDDEN);
@@ -308,12 +633,16 @@ void shelf_ime_init(void)
     lv_font_t * cand_font = g_font_18 ? g_font_18 : SHELF_FONT_BODY;
     if (cand_font) lv_obj_set_style_text_font(g_ime, cand_font, 0);
     lv_ime_pinyin_set_keyboard(g_ime, g_kb_cn);
+    /* Register post-handler AFTER lv_ime_pinyin_set_keyboard so empty candidate slots
+     * are hidden immediately after lv_ime_pinyin refreshes the candidate buffer. */
+    lv_obj_add_event_cb(g_kb_cn, shelf_kb_cn_post_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
     if (g_custom_dict) lv_ime_pinyin_set_dict(g_ime, g_custom_dict);
+
     g_cand_panel = lv_ime_pinyin_get_cand_panel(g_ime);
     if (g_cand_panel) {
         lv_obj_set_parent(g_cand_panel, g_cand_host);
         lv_obj_set_pos(g_cand_panel, 2, 2);
-        lv_obj_set_size(g_cand_panel, 310, 38);
+        lv_obj_set_size(g_cand_panel, 324, 38);
         lv_obj_set_style_bg_opa(g_cand_panel, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(g_cand_panel, 0, 0);
         lv_obj_set_style_pad_all(g_cand_panel, 2, 0);
@@ -331,10 +660,14 @@ void shelf_ime_init(void)
                                   LV_PART_ITEMS | LV_STATE_PRESSED);
         lv_obj_set_style_text_color(g_cand_panel, lv_color_hex(SHELF_COL_ON_PRIMARY_CONTAINER),
                                     LV_PART_ITEMS | LV_STATE_PRESSED);
+        lv_obj_add_event_cb(g_cand_panel, cand_post_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
         lv_obj_add_flag(g_cand_panel, LV_OBJ_FLAG_HIDDEN);
+        sync_cand_visibility(false);
     }
 
     g_cn = false;
+    g_cn_composing = false;
+    g_cand_page = 0;
     update_lang_button();
     lv_obj_add_flag(g_root, LV_OBJ_FLAG_HIDDEN);
     g_open = false;

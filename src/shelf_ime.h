@@ -13,6 +13,9 @@ void shelf_ime_detach(lv_obj_t * textarea);
 void shelf_ime_show(lv_obj_t * textarea);
 void shelf_ime_hide(void);
 bool shelf_ime_is_open(void);
+int shelf_ime_panel_height(void);
+typedef void (*shelf_ime_vis_cb_t)(bool open, int height);
+void shelf_ime_set_vis_cb(shelf_ime_vis_cb_t cb);
 lv_obj_t * shelf_ime_target(void);
 /* Optional: replace the pinyin dictionary (NULL restores LVGL default). */
 void shelf_ime_set_dict(lv_pinyin_dict_t * dict);

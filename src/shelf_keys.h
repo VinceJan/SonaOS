@@ -24,6 +24,7 @@ typedef enum {
     SHELF_ACT_POWER_OFF,
     SHELF_ACT_SEEK_FWD,
     SHELF_ACT_SEEK_BACK,
+    SHELF_ACT_KEY_LOCK,
     SHELF_ACT_COUNT
 } shelf_key_action_t;
 
@@ -31,6 +32,8 @@ typedef struct {
     shelf_key_action_t tap[SHELF_KEY_COUNT];
     shelf_key_action_t double_tap[SHELF_KEY_COUNT];
     shelf_key_action_t hold[SHELF_KEY_COUNT];
+    bool screen_off_vol;   /* allow Vol+/Vol- while screen is off (default true) */
+    bool screen_off_play;  /* allow Play/Next/Prev while screen is off (default true) */
 } shelf_keys_config_t;
 
 typedef struct {
@@ -48,6 +51,15 @@ void shelf_keys_load_config(void);
 bool shelf_keys_save_config(void);
 const shelf_keys_config_t * shelf_keys_config(void);
 void shelf_keys_set_binding(shelf_key_t key, int gesture, shelf_key_action_t action);
+void shelf_keys_set_screen_off_vol(bool allow);
+void shelf_keys_set_screen_off_play(bool allow);
+
+/* Runtime pocket HOLD (key lock) state. */
+bool shelf_keys_is_hold(void);
+void shelf_keys_set_hold(bool hold);
+bool shelf_keys_toggle_hold(void);
+/* Returns true if action may execute silently while screen is off (respects HOLD). */
+bool shelf_keys_action_allowed_screen_off(shelf_key_action_t action);
 
 const char * shelf_key_name(shelf_key_t key);
 const char * shelf_key_action_name(shelf_key_action_t action);

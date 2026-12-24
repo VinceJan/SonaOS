@@ -46,9 +46,9 @@ const char * shelf_music_style_key(int style)
 
 const char * shelf_music_style_title(int style)
 {
-    if (style == SHELF_MUSIC_STYLE_QQ) return "QQ 音乐风格";
+    if (style == SHELF_MUSIC_STYLE_QQ) return "海报沉浸";
     if (style == SHELF_MUSIC_STYLE_CLASSIC) return "经典列表";
-    return "苹果风格 Apple Music";
+    return "杂志画报";
 }
 
 void shelf_music_style_set(int style)

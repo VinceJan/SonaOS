@@ -40,7 +40,7 @@
 #define CELL_H 116
 #define ROW_PITCH 128
 #define GRID_X 20
-#define GRID_Y 8
+#define GRID_Y 12
 #define LABEL_Y 92
 
 #define TV_Y 52
@@ -57,10 +57,16 @@
 #define HOME_BAR_H 5
 #define HOME_BAR_Y SHELF_HOME_PILL_Y
 
-#define HOME_RING_COL        0xE2DDD4
+#define HOME_CELL_PRESSED    0xE2DDD4
 #define HOME_INDICATOR_LIGHT 0x1E1D1B
 #define HOME_INDICATOR_DUAL  0x8E8A82
 #define HOME_INDICATOR_DARK  0xF5F3EE
+
+#define EDGE_TOP_MAX_Y       36
+#define EDGE_BOTTOM_MIN_Y    748
+
+extern void shelf_settings_request_subpage(const char * page_id);
+extern void shelf_clock_bg_tick(void);
 
 typedef struct shelf_cell {
     lv_obj_t * obj;
@@ -89,7 +95,6 @@ typedef struct {
 
 /* Shared static styles for launcher chrome (64MB RAM mandate). */
 static lv_style_t s_style_home_bg;
-static lv_style_t s_style_ring;
 static lv_style_t s_style_cell_idle;
 static lv_style_t s_style_cell_pressed;
 static lv_style_t s_style_cell_drag;
@@ -132,6 +137,7 @@ static bool g_toast_visible;
 static uint32_t g_toast_start;
 static uint32_t g_toast_ms = 2000;
 static lv_obj_t * g_screen_off_catcher;
+static lv_obj_t * g_power_modal;
 
 lv_font_t * g_font_12;
 lv_font_t * g_font_14;
@@ -149,7 +155,11 @@ static uint32_t g_suppress_click_until;
 static int g_open_app;
 static shelf_cell_t * g_open_cell;
 static const shelf_app_ops_t * g_current_ops;
+static bool (*g_back_handler)(void);
 static transition_t g_trans;
+
+static lv_point_t g_touch_press_pt;
+static bool g_touch_press_valid;
 
 static uint32_t g_frame_count;
 static uint32_t g_last_fps_tick;
@@ -157,6 +167,15 @@ static int g_last_minute = -1;
 static int g_last_year = -1;
 static int g_last_otg_count = -1;
 static uint32_t g_last_net_audio_check;
+static uint32_t g_last_sys_poll;
+static bool g_sleep_seq_inited;
+static uint32_t g_last_sleep_fired;
+static bool g_disconn_seq_inited;
+static uint32_t g_last_disconn_seq;
+#ifndef HOST_PREVIEW
+static bool g_idle_shutdown_armed;
+static uint32_t g_idle_shutdown_start;
+#endif
 static int g_last_wifi_vis = -1;
 static int g_last_bt_vis = -1;
 static bool g_last_batt_valid;
@@ -164,6 +183,17 @@ static bool g_last_batt_present;
 static int g_last_batt_pct = -1;
 static bool g_last_batt_charging;
 static bool g_last_batt_full;
+
+static const char * const k_dock_ids[] = { "music", "settings", "files", "clock" };
+
+static bool is_dock_app_id(const char * id)
+{
+    if (!id) return false;
+    for (size_t i = 0; i < sizeof(k_dock_ids) / sizeof(k_dock_ids[0]); i++) {
+        if (strcmp(id, k_dock_ids[i]) == 0) return true;
+    }
+    return false;
+}
 
 static const void * g_font_mmap;
 static size_t g_font_mmap_size;
@@ -192,15 +222,6 @@ static void init_launcher_styles(void)
     lv_style_set_border_width(&s_style_home_bg, 0);
     lv_style_set_pad_all(&s_style_home_bg, 0);
 
-    /* Subtle 1px concentric acoustic wave rings. */
-    lv_style_init(&s_style_ring);
-    lv_style_set_bg_opa(&s_style_ring, LV_OPA_TRANSP);
-    lv_style_set_border_width(&s_style_ring, 1);
-    lv_style_set_border_color(&s_style_ring, lv_color_hex(HOME_RING_COL));
-    lv_style_set_border_opa(&s_style_ring, LV_OPA_COVER);
-    lv_style_set_radius(&s_style_ring, LV_RADIUS_CIRCLE);
-    lv_style_set_shadow_width(&s_style_ring, 0);
-
     /* Grid/dock cell states. */
     lv_style_init(&s_style_cell_idle);
     lv_style_set_radius(&s_style_cell_idle, 22);
@@ -208,7 +229,7 @@ static void init_launcher_styles(void)
     lv_style_set_border_width(&s_style_cell_idle, 0);
 
     lv_style_init(&s_style_cell_pressed);
-    lv_style_set_bg_color(&s_style_cell_pressed, lv_color_hex(HOME_RING_COL));
+    lv_style_set_bg_color(&s_style_cell_pressed, lv_color_hex(HOME_CELL_PRESSED));
     lv_style_set_bg_opa(&s_style_cell_pressed, 175);
 
     lv_style_init(&s_style_cell_drag);
@@ -438,6 +459,7 @@ static void trans_complete_cb(lv_anim_t * a)
         trans_delete(tr);
         g_busy = false;
     } else {
+        g_back_handler = NULL;
         if (g_app_view) {
             if (g_current_ops && g_current_ops->destroy)
                 g_current_ops->destroy();
@@ -552,6 +574,7 @@ static void start_open(shelf_cell_t * cell, int app_index)
 static void start_close(void)
 {
     if (g_busy || g_open_app < 0) return;
+    g_back_handler = NULL;
     shelf_ime_hide();
     int x0, y0;
     compute_icon_rect(g_open_cell, &x0, &y0);
@@ -560,13 +583,49 @@ static void start_close(void)
     trans_start(false, g_open_cell, g_open_app, x0, y0);
 }
 
+static void pointer_indev_cb(lv_event_t * e)
+{
+    lv_indev_t * indev = (lv_indev_t *) lv_event_get_target(e);
+    if (!indev) return;
+    lv_indev_get_point(indev, &g_touch_press_pt);
+    g_touch_press_valid = true;
+    shelf_power_note_activity();
+}
+
+static void app_view_pressed_cb(lv_event_t * e)
+{
+    lv_indev_t * indev = lv_event_get_indev(e);
+    if (!indev) indev = lv_indev_active();
+    if (!indev) return;
+    lv_indev_get_point(indev, &g_touch_press_pt);
+    g_touch_press_valid = true;
+}
+
 static void app_view_gesture_cb(lv_event_t * e)
 {
+    if (g_busy || g_power_modal || shelf_drawer_is_open() || shelf_lockscreen_is_locked())
+        return;
     lv_indev_t * indev = lv_event_get_indev(e);
     if (!indev) return;
     lv_dir_t dir = lv_indev_get_gesture_dir(indev);
-    if (dir == LV_DIR_BOTTOM) shelf_drawer_open();
-    else if (dir == LV_DIR_TOP) start_close();
+    int press_y = -1;
+    if (g_touch_press_valid) {
+        press_y = (int) g_touch_press_pt.y;
+    } else {
+        lv_point_t cur;
+        lv_indev_get_point(indev, &cur);
+        press_y = (int) cur.y;
+    }
+    if (dir == LV_DIR_BOTTOM) {
+        if (press_y >= 0 && press_y < EDGE_TOP_MAX_Y)
+            shelf_drawer_open();
+    } else if (dir == LV_DIR_TOP) {
+        if (press_y > EDGE_BOTTOM_MIN_Y) {
+            if (g_back_handler && g_back_handler())
+                return;
+            start_close();
+        }
+    }
 }
 
 static void home_bar_clicked_cb(lv_event_t * e)
@@ -601,21 +660,103 @@ static void set_next_boot_stock(void)
     sync();
 }
 
-static void power_action_cb(lv_event_t * e)
+static void close_power_menu(void)
 {
-    lv_event_code_t code = lv_event_get_code(e);
+    if (!g_power_modal) return;
+    lv_obj_delete(g_power_modal);
+    g_power_modal = NULL;
+}
+
+static void power_menu_cancel_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_power_menu();
+}
+
+static void power_menu_screen_off_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_power_menu();
+    ui_screen_set(false);
+}
+
+static void power_menu_stock_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_power_menu();
     set_next_boot_stock();
 #ifndef HOST_PREVIEW
-    if (code == LV_EVENT_LONG_PRESSED) {
-        shelf_log("power off requested");
-        shelf_power_shutdown();
-    } else {
-        shelf_log("reboot to HiByOS requested");
-        reboot(RB_AUTOBOOT);
-    }
+    shelf_log("reboot to HiByOS requested");
+    reboot(RB_AUTOBOOT);
 #else
-    shelf_log("preview: power action %d (reboot suppressed)", (int) code);
+    shelf_log("preview: reboot to HiByOS suppressed");
+    show_toast("预览模式：已模拟切回原厂", 1800);
 #endif
+}
+
+static void power_menu_shutdown_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    close_power_menu();
+    set_next_boot_stock();
+#ifndef HOST_PREVIEW
+    shelf_log("power off requested");
+    shelf_power_shutdown();
+#else
+    shelf_log("preview: power off suppressed");
+    show_toast("预览模式：已模拟关机", 1800);
+#endif
+}
+
+static void power_menu_card_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+}
+
+static void open_power_menu(void)
+{
+    if (g_power_modal) return;
+    if (shelf_drawer_is_open()) shelf_drawer_close();
+
+    lv_obj_t * scrim = shelf_ui_box(lv_layer_top(), 0, 0, SHELF_W, SHELF_H);
+    lv_obj_add_style(scrim, &g_shelf_styles.scrim, 0);
+    lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(scrim, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(scrim, power_menu_cancel_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    g_power_modal = scrim;
+
+    const int cw = 384;
+    const int ch = 354;
+    lv_obj_t * card = shelf_ui_card_create(scrim, (SHELF_W - cw) / 2, (SHELF_H - ch) / 2, cw, ch);
+    lv_obj_set_style_radius(card, SHELF_RAD_XXL, 0);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(card, power_menu_card_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t * tl = shelf_ui_label(card, "电源选项", SHELF_FONT_TITLE_MD, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(tl, 24, 24);
+    lv_obj_set_width(tl, cw - 48);
+
+    lv_obj_t * sub = shelf_ui_label(card, "请选择电源操作", SHELF_FONT_BODY,
+                                    SHELF_COL_ON_SURFACE_VARIANT);
+    lv_obj_set_pos(sub, 24, 58);
+    lv_obj_set_width(sub, cw - 48);
+
+    const int bw = cw - 48;
+    const int bh = 50;
+    shelf_ui_button(card, 24, 96, bw, bh, SHELF_BTN_TONAL, "lock", "熄屏",
+                    power_menu_screen_off_cb, NULL);
+    shelf_ui_button(card, 24, 158, bw, bh, SHELF_BTN_OUTLINED, "refresh", "切回原厂",
+                    power_menu_stock_cb, NULL);
+    shelf_ui_button(card, 24, 220, bw, bh, SHELF_BTN_DESTRUCTIVE, "power_settings_new", "关机",
+                    power_menu_shutdown_cb, NULL);
+    shelf_ui_button(card, 24, 282, bw, bh, SHELF_BTN_SECONDARY, NULL, "取消",
+                    power_menu_cancel_cb, NULL);
+}
+
+static void power_action_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    open_power_menu();
 }
 
 static void home_control_center_cb(lv_event_t * e)
@@ -627,6 +768,7 @@ static void home_control_center_cb(lv_event_t * e)
 static void screen_catcher_cb(lv_event_t * e)
 {
     (void) e;
+    if (shelf_keys_is_hold()) return;
     ui_screen_set(true);
 }
 
@@ -635,11 +777,17 @@ static void ui_screen_set(bool on)
     bool was_on = shelf_power_screen_is_on();
     shelf_power_screen_set(on);
     if (!on) {
-        if (was_on && shelf_lockscreen_enabled_get())
+        close_power_menu();
+        if (was_on && (shelf_lockscreen_enabled_get() || shelf_keys_is_hold()))
             shelf_lockscreen_set_locked(true);
         shelf_lockscreen_show(false);
         if (shelf_drawer_is_open()) shelf_drawer_close();
     } else {
+        shelf_power_note_activity();
+        lv_display_trigger_activity(NULL);
+#ifndef HOST_PREVIEW
+        g_idle_shutdown_armed = false;
+#endif
         shelf_lockscreen_show(shelf_lockscreen_is_locked());
     }
     if (!g_screen_off_catcher) return;
@@ -704,21 +852,73 @@ static void ui_key_event_cb(const shelf_key_event_t * ev, void * user)
 {
     (void) user;
     if (!ev) return;
-    /* While the screen is off any key only wakes it and is consumed. */
-    if (!shelf_power_screen_is_on()) {
-        ui_screen_set(true);
+
+    bool screen_on = shelf_power_screen_is_on();
+
+    /* Bluetooth AVRCP remote transport keys execute silently in any screen state. */
+    if (ev->avrcp) {
+        if (ev->action == SHELF_ACT_PLAY_PAUSE ||
+            ev->action == SHELF_ACT_NEXT ||
+            ev->action == SHELF_ACT_PREV) {
+            int mapped = ev->action == SHELF_ACT_PLAY_PAUSE ? 0 :
+                         ev->action == SHELF_ACT_NEXT ? 1 : 2;
+            shelf_bt_post_avrcp_action(mapped);
+            shelf_power_note_activity();
+#ifndef HOST_PREVIEW
+            g_idle_shutdown_armed = false;
+#endif
+        }
         return;
     }
+
+    if (ev->action == SHELF_ACT_KEY_LOCK) {
+        bool locked = shelf_keys_toggle_hold();
+        shelf_lockscreen_update(NULL);
+        if (screen_on) {
+            shelf_power_note_activity();
+            lv_display_trigger_activity(NULL);
+            show_toast(locked ? "按键已锁定 (HOLD)" : "按键锁定已解除", 1600);
+        }
+        return;
+    }
+
+    if (!screen_on) {
+        if (ev->action == SHELF_ACT_POWER_OFF) {
+            shelf_log("keys: power off requested");
+            set_next_boot_stock();
+            shelf_power_shutdown();
+            return;
+        }
+        if (ev->action == SHELF_ACT_SCREEN_TOGGLE || ev->key == SHELF_KEY_POWER) {
+            ui_screen_set(true);
+            return;
+        }
+        if (!shelf_keys_action_allowed_screen_off(ev->action)) {
+            /* Under pocket HOLD, only Power wakes the LCD to show Lockscreen + HOLD. */
+            if (!shelf_keys_is_hold())
+                ui_screen_set(true);
+            return;
+        }
+        /* Allowed blind screen-off key: execute silently without waking LCD. */
+        shelf_power_note_activity();
+#ifndef HOST_PREVIEW
+        g_idle_shutdown_armed = false;
+#endif
+    } else {
+        shelf_power_note_activity();
+        lv_display_trigger_activity(NULL);
+        if (shelf_keys_is_hold() &&
+            ev->action != SHELF_ACT_SCREEN_TOGGLE &&
+            ev->action != SHELF_ACT_POWER_OFF) {
+            show_toast("按键已锁定 (HOLD)", 1400);
+            return;
+        }
+    }
+
     switch (ev->action) {
     case SHELF_ACT_PLAY_PAUSE:
     case SHELF_ACT_NEXT:
     case SHELF_ACT_PREV: {
-        if (ev->avrcp) {
-            int mapped = ev->action == SHELF_ACT_PLAY_PAUSE ? 0 :
-                         ev->action == SHELF_ACT_NEXT ? 1 : 2;
-            shelf_bt_post_avrcp_action(mapped);
-            break;
-        }
         shelf_bt_state_t st;
         shelf_bt_get_state(&st);
         if (st.dac_mode) {
@@ -735,17 +935,26 @@ static void ui_key_event_cb(const shelf_key_event_t * ev, void * user)
     case SHELF_ACT_VOL_UP:
     case SHELF_ACT_VOL_DOWN: {
         shelf_audioc_state_t st;
+        memset(&st, 0, sizeof(st));
         int cur = 60;
-        if (shelf_audioc_read_state(&st) && st.volume >= 0 && st.volume <= 100)
-            cur = st.volume;
+        int cap = 100;
+        if (shelf_audioc_read_state(&st)) {
+            if (st.volume >= 0 && st.volume <= 100) cur = st.volume;
+            if (st.max_volume >= 50 && st.max_volume <= 100) cap = st.max_volume;
+        }
         int step = ev->hold ? (ev->repeat > 0 ? ev->repeat * 2 : 2) : 5;
         int nv = cur + (ev->action == SHELF_ACT_VOL_UP ? step : -step);
         if (nv < 0) nv = 0;
-        if (nv > 100) nv = 100;
+        if (nv > cap) nv = cap;
         shelf_audioc_command("set_volume %d", nv);
-        char buf[32];
-        snprintf(buf, sizeof(buf), "音量 %d%%", nv);
-        show_toast(buf, 1200);
+        if (screen_on) {
+            char buf[40];
+            if (cap < 100 && nv >= cap && ev->action == SHELF_ACT_VOL_UP)
+                snprintf(buf, sizeof(buf), "音量 %d%% (已达上限)", nv);
+            else
+                snprintf(buf, sizeof(buf), "音量 %d%%", nv);
+            show_toast(buf, 1200);
+        }
         break;
     }
     case SHELF_ACT_SCREEN_TOGGLE:
@@ -761,7 +970,8 @@ static void ui_key_event_cb(const shelf_key_event_t * ev, void * user)
         int steps = ev->repeat > 0 ? ev->repeat : 1;
         int delta = 3000 * steps * (ev->action == SHELF_ACT_SEEK_FWD ? 1 : -1);
         shelf_audio_command("seek_rel %d", delta);
-        show_toast(ev->action == SHELF_ACT_SEEK_FWD ? "快进" : "快退", 900);
+        if (screen_on)
+            show_toast(ev->action == SHELF_ACT_SEEK_FWD ? "快进" : "快退", 900);
         break;
     }
     default:
@@ -779,8 +989,8 @@ static void keys_timer_cb(lv_timer_t * timer)
 
 static void build_battery_widget(void)
 {
-    /* Home status bar only (x=288..372, clear of WiFi/BT at 214..282 and bell at 376..424). */
-    g_batt_group = new_obj(g_scr, 288, 10, 84, 24);
+    /* Home status bar only (x=268..350, clear of WiFi/BT at 196..260 and bell at 362..406). */
+    g_batt_group = new_obj(g_scr, 268, 10, 82, 24);
     lv_obj_clear_flag(g_batt_group, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_batt_group, LV_OBJ_FLAG_HIDDEN);
 
@@ -815,7 +1025,7 @@ static void build_battery_widget(void)
     lv_obj_add_flag(g_batt_bolt, LV_OBJ_FLAG_HIDDEN);
 
     g_batt_label = shelf_ui_label(g_batt_group, "", SHELF_FONT_CAPTION, SHELF_COL_INK_PILL);
-    lv_obj_set_pos(g_batt_label, 40, 4);
+    lv_obj_set_pos(g_batt_label, 38, 4);
     lv_obj_set_width(g_batt_label, 44);
 }
 
@@ -894,6 +1104,7 @@ static void build_global_status(void)
 
 static void show_app_view(int app_index)
 {
+    g_back_handler = NULL;
     if (g_current_ops && g_current_ops->destroy)
         g_current_ops->destroy();
     g_current_ops = NULL;
@@ -907,6 +1118,7 @@ static void show_app_view(int app_index)
     g_app_view = new_obj(g_scr, 0, 0, SHELF_W, SHELF_H);
     shelf_ui_apply_page(g_app_view, false);
     lv_obj_add_flag(g_app_view, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_app_view, app_view_pressed_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(g_app_view, app_view_gesture_cb, LV_EVENT_GESTURE, NULL);
 
     const shelf_app_ops_t * ops = shelf_app_ops_find(app->id);
@@ -949,6 +1161,7 @@ static void show_app_view(int app_index)
                              SHELF_HOME_HIT_Y, hit_w, SHELF_H - SHELF_HOME_HIT_Y);
     lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(hit, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(hit, app_view_pressed_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(hit, home_bar_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(hit, app_view_gesture_cb, LV_EVENT_GESTURE, NULL);
 
@@ -1059,7 +1272,6 @@ static void reorder_page(int page, int old_slot, int new_slot)
 
     shelf_cell_t * oldcells[SHELF_PAGE_SIZE];
     shelf_cell_t * newcells[SHELF_PAGE_SIZE];
-    shelf_app_t newapps[SHELF_PAGE_SIZE];
     for (int i = 0; i < count; i++) oldcells[i] = g_page_cells[page][i];
     shelf_cell_t * dragged = oldcells[old_slot];
 
@@ -1072,12 +1284,7 @@ static void reorder_page(int page, int old_slot, int new_slot)
     if (k == new_slot) newcells[k++] = dragged;
     if (k != count) return;
 
-    for (int i = 0; i < count; i++) newapps[i] = g_apps[newcells[i]->app];
-
-    int base = page * SHELF_PAGE_SIZE;
     for (int i = 0; i < count; i++) {
-        g_apps[base + i] = newapps[i];
-        newcells[i]->app = base + i;
         newcells[i]->slot = i;
         g_page_cells[page][i] = newcells[i];
         int col = i % SHELF_GRID_COLS;
@@ -1115,7 +1322,7 @@ static void drag_end(shelf_cell_t * cell, bool dropped)
     g_drag_cell = NULL;
     g_suppress_click_until = lv_tick_get() + 450;
     lv_obj_remove_style(cell->obj, &s_style_cell_drag, 0);
-    lv_obj_add_flag(g_tileview, LV_OBJ_FLAG_SCROLLABLE);
+    if (g_page_count > 1) lv_obj_add_flag(g_tileview, LV_OBJ_FLAG_SCROLLABLE);
 
     if (dropped && target != cell->slot) {
         reorder_page(page, cell->slot, target);
@@ -1148,7 +1355,7 @@ static void cell_event_cb(lv_event_t * e)
 
 static void update_dots(int page)
 {
-    if (g_page_count <= 0) return;
+    if (g_page_count <= 1) return;
     const int active_w = 18;
     const int idle_w = 6;
     const int gap = 8;
@@ -1170,6 +1377,8 @@ static void update_dots(int page)
 
 static void build_dots(void)
 {
+    memset(g_dots, 0, sizeof(g_dots));
+    if (g_page_count <= 1) return;
     for (int i = 0; i < g_page_count && i < SHELF_MAX_PAGES; i++) {
         lv_obj_t * d = new_obj(g_scr, 0, DOTS_Y, 6, 6);
         lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
@@ -1186,10 +1395,9 @@ static void build_dock(void)
     lv_obj_set_style_radius(g_dock, SHELF_RAD_XXL, 0);
     lv_obj_clear_flag(g_dock, LV_OBJ_FLAG_CLICKABLE);
 
-    static const char * dock_ids[] = { "music", "settings", "files", "clock" };
     g_dock_count = 0;
-    for (size_t i = 0; i < sizeof(dock_ids) / sizeof(dock_ids[0]); i++) {
-        int idx = shelf_app_find(dock_ids[i]);
+    for (size_t i = 0; i < sizeof(k_dock_ids) / sizeof(k_dock_ids[0]); i++) {
+        int idx = shelf_app_find(k_dock_ids[i]);
         if (idx < 0) continue;
         int slot = g_dock_count++;
         build_cell(g_dock, &g_dock_cells[slot], idx, -1, slot,
@@ -1249,6 +1457,7 @@ static void ui_timer_cb(lv_timer_t * t)
         show_toast(mbuf, 5000);
         shelf_log("alarm: %02d:%02d", alarm_h, alarm_m);
     }
+    shelf_clock_bg_tick();
 
     if (g_debug_label) {
         uint32_t now = lv_tick_get();
@@ -1290,17 +1499,113 @@ static void ui_timer_cb(lv_timer_t * t)
     shelf_drawer_update();
     if (!g_busy && g_app_view && g_current_ops && g_current_ops->tick)
         g_current_ops->tick();
+
     uint32_t now = lv_tick_get();
-    if (now - g_last_net_audio_check >= 2000) {
-        g_last_net_audio_check = now;
+
+#ifndef HOST_PREVIEW
+    /* Auto screen-off policy (disabled in HOST_PREVIEW so renders never blank). */
+    if (shelf_power_screen_is_on()) {
+        int off_sec = shelf_power_auto_screen_off_get();
+        if (off_sec > 0) {
+            uint32_t lv_idle = lv_display_get_inactive_time(NULL) / 1000u;
+            uint32_t key_idle = shelf_power_idle_sec();
+            uint32_t idle_sec = lv_idle < key_idle ? lv_idle : key_idle;
+            if (idle_sec >= (uint32_t) off_sec) {
+                shelf_log("power: auto screen off after %us", (unsigned) idle_sec);
+                ui_screen_set(false);
+            }
+        }
+    }
+#endif
+
+    if (now - g_last_sys_poll >= 1000) {
+        g_last_sys_poll = now;
+
+        shelf_audio_state_t mst;
+        memset(&mst, 0, sizeof(mst));
+        bool have_mst = shelf_audio_read_state(&mst);
+        if (have_mst) {
+            if (!g_sleep_seq_inited) {
+                g_sleep_seq_inited = true;
+                g_last_sleep_fired = mst.sleep_fired;
+            } else if (mst.sleep_fired != g_last_sleep_fired) {
+                g_last_sleep_fired = mst.sleep_fired;
+                if (mst.sleep_shutdown) {
+                    shelf_log("sleep timer: shutdown triggered");
+#ifndef HOST_PREVIEW
+                    set_next_boot_stock();
+                    shelf_power_shutdown();
+#else
+                    show_toast("睡眠定时已触发（预览模式）", 2400);
+#endif
+                } else {
+                    shelf_log("sleep timer: paused playback");
+                    if (shelf_power_screen_is_on())
+                        show_toast("睡眠定时已暂停播放", 2600);
+                }
+            }
+        }
+
         shelf_audioc_state_t ast;
+        memset(&ast, 0, sizeof(ast));
+        bool have_ast = shelf_audioc_read_state(&ast);
+        if (have_ast) {
+            if (!g_disconn_seq_inited) {
+                g_disconn_seq_inited = true;
+                g_last_disconn_seq = ast.disconnect_seq;
+            } else if (ast.disconnect_seq != g_last_disconn_seq) {
+                g_last_disconn_seq = ast.disconnect_seq;
+                const char * msg;
+                if (strcmp(ast.disconnect_reason, "headphone") == 0) {
+                    msg = ast.auto_pause_disconnect ? "耳机已拔出，已暂停播放" : "耳机已拔出";
+                } else if (strcmp(ast.disconnect_reason, "usb_dac") == 0) {
+                    msg = ast.auto_pause_disconnect ? "USB DAC 已断开，已暂停播放" : "USB DAC 已断开";
+                } else if (strcmp(ast.disconnect_reason, "bluetooth") == 0) {
+                    msg = ast.auto_pause_disconnect ? "蓝牙已断开，已暂停播放" : "蓝牙已断开";
+                } else {
+                    msg = ast.auto_pause_disconnect ? "音频输出已断开，已暂停播放" : "音频输出已断开";
+                }
+                shelf_log("audio: disconnect reason=%s seq=%u",
+                          ast.disconnect_reason, (unsigned) ast.disconnect_seq);
+                if (shelf_power_screen_is_on())
+                    show_toast(msg, 2600);
+            }
+        }
+
         shelf_bt_state_t bst_bt;
         shelf_bt_get_state(&bst_bt);
-        update_connectivity_icons();
-        if (shelf_audioc_read_state(&ast) && strcmp(ast.output, "bluetooth") == 0 &&
-            !bst_bt.audio_connected && !bst_bt.dac_mode) {
-            shelf_audioc_command("set_output internal");
-            show_toast("蓝牙音频已断开，切回内置音频", 2000);
+
+#ifndef HOST_PREVIEW
+        /* Idle auto-shutdown: screen off, not playing, not charging, not BT DAC. */
+        int idle_min = shelf_power_idle_shutdown_get();
+        bool charging = bst.present && (bst.charging || bst.full);
+        bool playing = have_mst && mst.state == SHELF_AUDIO_PLAYING;
+        bool streaming = have_ast && ast.streaming;
+        bool eligible = !shelf_power_screen_is_on() && idle_min > 0 &&
+                        !playing && !charging && !bst_bt.dac_mode && !streaming;
+        if (eligible) {
+            if (!g_idle_shutdown_armed) {
+                g_idle_shutdown_armed = true;
+                g_idle_shutdown_start = now;
+            } else if (now - g_idle_shutdown_start >= (uint32_t) idle_min * 60000u) {
+                shelf_log("power: idle auto-shutdown after %d min", idle_min);
+                set_next_boot_stock();
+                shelf_power_shutdown();
+            }
+        } else {
+            g_idle_shutdown_armed = false;
+        }
+#endif
+
+        if (now - g_last_net_audio_check >= 2000) {
+            g_last_net_audio_check = now;
+            update_connectivity_icons();
+            if (have_ast && strcmp(ast.output, "bluetooth") == 0 &&
+                !bst_bt.audio_connected && !bst_bt.dac_mode) {
+                shelf_audioc_command("set_output internal");
+                if (shelf_power_screen_is_on())
+                    show_toast("蓝牙音频已断开，切回内置音频", 2000);
+            }
         }
     }
 }
@@ -1358,19 +1663,19 @@ static void build_home(void)
     g_last_minute = -1;
     g_last_year = -1;
 
-    /* Warm Stone Architectural Backdrop (#EFECE6) + concentric 1px #E2DDD4 acoustic wave rings. */
+    /* Clean serene Warm Stone Architectural Backdrop (#EFECE6). */
     lv_obj_add_style(g_scr, &s_style_home_bg, 0);
     lv_obj_clear_flag(g_scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t * ring_inner = new_obj(g_scr, 240 - 170, 290 - 170, 340, 340);
-    lv_obj_add_style(ring_inner, &s_style_ring, 0);
-    lv_obj_clear_flag(ring_inner, LV_OBJ_FLAG_CLICKABLE);
+    /* Deduplicate Dock apps from the upper Launcher Grid. */
+    int grid_apps[SHELF_MAX_APPS];
+    int grid_count = 0;
+    for (int i = 0; i < g_app_count; i++) {
+        if (!is_dock_app_id(g_apps[i].id))
+            grid_apps[grid_count++] = i;
+    }
 
-    lv_obj_t * ring_outer = new_obj(g_scr, 240 - 260, 290 - 260, 520, 520);
-    lv_obj_add_style(ring_outer, &s_style_ring, 0);
-    lv_obj_clear_flag(ring_outer, LV_OBJ_FLAG_CLICKABLE);
-
-    g_page_count = (g_app_count + SHELF_PAGE_SIZE - 1) / SHELF_PAGE_SIZE;
+    g_page_count = (grid_count + SHELF_PAGE_SIZE - 1) / SHELF_PAGE_SIZE;
     if (g_page_count < 1) g_page_count = 1;
     if (g_page_count > SHELF_MAX_PAGES) g_page_count = SHELF_MAX_PAGES;
     g_active_page = 0;
@@ -1384,9 +1689,12 @@ static void build_home(void)
     lv_obj_set_style_pad_all(g_tileview, 0, 0);
     lv_obj_set_scrollbar_mode(g_tileview, LV_SCROLLBAR_MODE_OFF);
     lv_obj_clear_flag(g_tileview, LV_OBJ_FLAG_CLICKABLE);
+    if (g_page_count <= 1)
+        lv_obj_clear_flag(g_tileview, LV_OBJ_FLAG_SCROLLABLE);
 
     for (int p = 0; p < g_page_count; p++) {
-        g_tiles[p] = lv_tileview_add_tile(g_tileview, (uint8_t) p, 0, LV_DIR_HOR);
+        g_tiles[p] = lv_tileview_add_tile(g_tileview, (uint8_t) p, 0,
+                                          g_page_count > 1 ? LV_DIR_HOR : LV_DIR_NONE);
         lv_obj_set_style_bg_opa(g_tiles[p], LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(g_tiles[p], 0, 0);
         lv_obj_set_style_radius(g_tiles[p], 0, 0);
@@ -1394,7 +1702,7 @@ static void build_home(void)
         lv_obj_clear_flag(g_tiles[p], LV_OBJ_FLAG_SCROLLABLE);
 
         int base = p * SHELF_PAGE_SIZE;
-        int count = g_app_count - base;
+        int count = grid_count - base;
         if (count > SHELF_PAGE_SIZE) count = SHELF_PAGE_SIZE;
         if (count < 0) count = 0;
         g_page_count_cells[p] = count;
@@ -1402,7 +1710,8 @@ static void build_home(void)
         for (int i = 0; i < count; i++) {
             int col = i % SHELF_GRID_COLS;
             int row = i / SHELF_GRID_COLS;
-            g_page_cells[p][i] = build_cell(g_tiles[p], &g_grid_cells[p][i], base + i,
+            g_page_cells[p][i] = build_cell(g_tiles[p], &g_grid_cells[p][i],
+                                            grid_apps[base + i],
                                             p, i, GRID_X + col * CELL_W,
                                             GRID_Y + row * ROW_PITCH, ICON_X, ICON_Y, true);
         }
@@ -1425,38 +1734,68 @@ static void build_home(void)
     if (shelf_debug_enabled()) {
         g_debug_label = shelf_ui_label(g_scr, "0fps 0M",
                                        SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-        lv_obj_set_pos(g_debug_label, 88, 14);
+        lv_obj_set_pos(g_debug_label, 86, 14);
     } else {
         g_debug_label = NULL;
         lv_obj_t * brand = shelf_ui_label(g_scr, "SHELF",
                                           SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
         lv_obj_set_style_text_letter_space(brand, 2, 0);
-        lv_obj_set_pos(brand, 88, 14);
+        lv_obj_set_pos(brand, 86, 14);
     }
 
-    /* Control-center tap target (WiFi + BT), clear of top hotzone (0..200) and battery (288..372). */
-    lv_obj_t * cc_btn = new_obj(g_scr, 214, 0, 68, SHELF_STATUS_BAR_H);
+    /* Control-center tap target (WiFi + BT), clear of top hotzone (0..192) and battery (268..350). */
+    lv_obj_t * cc_btn = new_obj(g_scr, 196, 0, 64, SHELF_STATUS_BAR_H);
     lv_obj_add_style(cc_btn, &s_style_status_hit, 0);
     lv_obj_add_style(cc_btn, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
     lv_obj_add_flag(cc_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(cc_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(cc_btn, home_control_center_cb, LV_EVENT_SHORT_CLICKED, NULL);
-    g_wifi_status_icon = shelf_ui_icon(cc_btn, "wifi", 8, 11, 22, SHELF_COL_INK_PILL);
-    g_bt_status_icon = shelf_ui_icon(cc_btn, "bluetooth", 36, 11, 22, SHELF_COL_INK_PILL);
+    g_wifi_status_icon = shelf_ui_icon(cc_btn, "wifi", 6, 11, 22, SHELF_COL_INK_PILL);
+    g_bt_status_icon = shelf_ui_icon(cc_btn, "bluetooth", 34, 11, 22, SHELF_COL_INK_PILL);
     update_connectivity_icons();
 
-    /* Power button (short press = reboot to HiByOS, long press = power off). */
-    lv_obj_t * power_hit = new_obj(g_scr, 428, 0, 48, SHELF_STATUS_BAR_H);
+    /* Power button (opens confirmation modal; generous 22px touch gap from bell at 362..406). */
+    lv_obj_t * power_hit = new_obj(g_scr, 428, 0, 44, SHELF_STATUS_BAR_H);
     lv_obj_add_style(power_hit, &s_style_status_hit, 0);
     lv_obj_add_style(power_hit, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
     lv_obj_add_flag(power_hit, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(power_hit, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(power_hit, power_action_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(power_hit, power_action_cb, LV_EVENT_LONG_PRESSED, NULL);
-    shelf_ui_icon(power_hit, "power_settings_new", 13, 11, 22, SHELF_COL_ON_SURFACE_VARIANT);
+    shelf_ui_icon(power_hit, "power_settings_new", 11, 11, 22, SHELF_COL_ON_SURFACE_VARIANT);
 
     update_clock();
     lv_timer_create(ui_timer_cb, 250, NULL);
-    shelf_log("home built: %d apps, %d pages, dock=%d", g_app_count, g_page_count, g_dock_count);
+    shelf_log("home built: %d apps (%d grid, %d dock), %d pages",
+              g_app_count, grid_count, g_dock_count, g_page_count);
+}
+
+void shelf_ui_screen_off(void)
+{
+    ui_screen_set(false);
+}
+
+void shelf_ui_register_back_handler(bool (*fn)(void))
+{
+    g_back_handler = fn;
+}
+
+void shelf_ui_show_toast(const char * msg)
+{
+    show_toast(msg, 2200);
+}
+
+void shelf_ui_open_settings_page(const char * page_id)
+{
+    if (shelf_drawer_is_open()) shelf_drawer_close();
+    shelf_settings_request_subpage(page_id);
+    int idx = shelf_app_find("settings");
+    if (idx < 0) return;
+    if (g_open_app == idx && g_app_view && !g_busy) {
+        show_app_view(idx);
+    } else {
+        shelf_ui_open_app_index(idx);
+    }
 }
 
 void shelf_ui_open_app_index(int index)
@@ -1511,6 +1850,10 @@ void shelf_ui_init(lv_display_t * disp)
 
     g_scr = lv_screen_active();
     lv_display_add_event_cb(disp, display_event_cb, LV_EVENT_FLUSH_FINISH, NULL);
+    for (lv_indev_t * indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
+            lv_indev_add_event_cb(indev, pointer_indev_cb, LV_EVENT_PRESSED, NULL);
+    }
     build_home();
     build_global_status();
     shelf_ime_init();

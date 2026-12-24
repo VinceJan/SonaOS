@@ -13,7 +13,9 @@ typedef void (*shelf_gallery_change_cb_t)(void * user_data);
  * beyond the viewer's internal limit. */
 void shelf_gallery_open_viewer(const char * const * paths, int count, int index);
 bool shelf_gallery_viewer_is_open(void);
+bool shelf_gallery_handle_back(void);
 void shelf_gallery_close_viewer(void);
 void shelf_gallery_set_change_cb(shelf_gallery_change_cb_t cb, void * user_data);
+int  shelf_gallery_path_cmp(const char * a, const char * b);
 
 #endif

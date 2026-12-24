@@ -114,6 +114,11 @@ bool shelf_audioc_read_state(shelf_audioc_state_t * out)
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     snprintf(out->output, sizeof(out->output), "internal");
+    snprintf(out->tone_mode_name, sizeof(out->tone_mode_name), "off");
+    out->max_volume = 100;
+    out->boot_vol_limit = 0;
+    out->auto_pause_disconnect = true;
+    out->headphone_plugged = -1;
     FILE * f = fopen(SHELF_AUDIOD_STATE, "r");
     if (!f) return false;
 
@@ -160,6 +165,22 @@ bool shelf_audioc_read_state(shelf_audioc_state_t * out)
             snprintf(out->source, sizeof(out->source), "%s", val);
         else if (strcmp(key, "rate") == 0)
             out->rate = (unsigned int) strtoul(val, NULL, 10);
+        else if (strcmp(key, "max_volume") == 0)
+            out->max_volume = atoi(val);
+        else if (strcmp(key, "boot_vol_limit") == 0)
+            out->boot_vol_limit = atoi(val);
+        else if (strcmp(key, "auto_pause_disconnect") == 0)
+            out->auto_pause_disconnect = atoi(val) != 0;
+        else if (strcmp(key, "disconnect_seq") == 0)
+            out->disconnect_seq = (uint32_t) strtoul(val, NULL, 10);
+        else if (strcmp(key, "disconnect_reason") == 0)
+            snprintf(out->disconnect_reason, sizeof(out->disconnect_reason), "%s", val);
+        else if (strcmp(key, "dsp_active") == 0)
+            out->dsp_active = atoi(val) != 0;
+        else if (strcmp(key, "tone_mode_name") == 0)
+            snprintf(out->tone_mode_name, sizeof(out->tone_mode_name), "%s", val);
+        else if (strcmp(key, "headphone_plugged") == 0)
+            out->headphone_plugged = atoi(val);
     }
     fclose(f);
     return have_version;
@@ -221,4 +242,26 @@ int shelf_audioc_stream_write(int fd, const int16_t * interleaved,
 int shelf_audioc_stream_abort(void)
 {
     return shelf_audioc_command("stream_abort");
+}
+
+int shelf_audioc_set_max_volume(int percent)
+{
+    if (percent < 50) percent = 50;
+    if (percent > 100) percent = 100;
+    return shelf_audioc_command("set_max_volume %d", percent);
+}
+
+int shelf_audioc_set_boot_volume_limit(int percent)
+{
+    if (percent <= 0) percent = 0;
+    else {
+        if (percent < 20) percent = 20;
+        if (percent > 80) percent = 80;
+    }
+    return shelf_audioc_command("set_boot_volume_limit %d", percent);
+}
+
+int shelf_audioc_set_auto_pause(bool enabled)
+{
+    return shelf_audioc_command("set_auto_pause %d", enabled ? 1 : 0);
 }

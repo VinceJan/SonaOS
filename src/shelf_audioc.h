@@ -41,6 +41,14 @@ typedef struct {
     bool streaming;
     char source[33];   /* app id of the active PCM client, or empty */
     unsigned int rate;
+    int max_volume;            /* 50..100 ear-protection volume cap (default 100) */
+    int boot_vol_limit;        /* 0 = off, or 20..80 startup volume cap */
+    bool auto_pause_disconnect;/* pause music on output disconnect (default true) */
+    uint32_t disconnect_seq;   /* increments on USB DAC / BT / headphone unplug */
+    char disconnect_reason[24];/* "usb_dac", "bluetooth", "headphone", or "" */
+    bool dsp_active;           /* true if any DSP/tone stage is actively processing */
+    char tone_mode_name[12];   /* "off", "graphic", "peq", "mseb" */
+    int headphone_plugged;     /* -1 unknown/host, 0 unplugged, 1 plugged */
 } shelf_audioc_state_t;
 
 /* Sends one control command to shelf-audiod ("set_volume 30", "set_mute 1",
@@ -57,5 +65,10 @@ int shelf_audioc_stream_write(int fd, const int16_t * interleaved,
                               uint32_t frames, unsigned int channels);
 /* Asks the service to drop the active stream immediately (no drain). */
 int shelf_audioc_stream_abort(void);
+
+/* Convenience control helpers for v2 volume protection & auto-pause policy. */
+int shelf_audioc_set_max_volume(int percent);
+int shelf_audioc_set_boot_volume_limit(int percent);
+int shelf_audioc_set_auto_pause(bool enabled);
 
 #endif

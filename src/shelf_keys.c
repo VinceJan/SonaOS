@@ -33,17 +33,20 @@ static int g_fd_count;
 static uint32_t g_last_rescan;
 static key_state_t g_states[SHELF_KEY_COUNT];
 static shelf_keys_config_t g_cfg;
+static bool g_hold_locked;
 
 static const char * const key_names[SHELF_KEY_COUNT] = {
     "power", "play", "next", "vol_up", "vol_down"
 };
 static const char * const action_names[SHELF_ACT_COUNT] = {
     "none", "play_pause", "next", "prev", "volume_up", "volume_down",
-    "screen_toggle", "power_off", "seek_forward", "seek_backward"
+    "screen_toggle", "power_off", "seek_forward", "seek_backward",
+    "key_lock"
 };
 static const char * const action_titles[SHELF_ACT_COUNT] = {
     "无动作", "播放/暂停", "下一曲", "上一曲", "音量 +", "音量 -",
-    "开关屏幕", "关机", "快进", "快退"
+    "开关屏幕", "关机", "快进", "快退",
+    "按键锁定"
 };
 
 static void set_defaults(shelf_keys_config_t * c)
@@ -64,6 +67,8 @@ static void set_defaults(shelf_keys_config_t * c)
     c->tap[SHELF_KEY_VOL_DOWN] = SHELF_ACT_VOL_DOWN;
     c->double_tap[SHELF_KEY_VOL_DOWN] = SHELF_ACT_NONE;
     c->hold[SHELF_KEY_VOL_DOWN] = SHELF_ACT_VOL_DOWN;
+    c->screen_off_vol = true;
+    c->screen_off_play = true;
 }
 
 static void set_timing(void)
@@ -121,6 +126,52 @@ void shelf_keys_set_binding(shelf_key_t key, int gesture, shelf_key_action_t act
     else if (gesture == 2) g_cfg.hold[key] = action;
 }
 
+void shelf_keys_set_screen_off_vol(bool allow)
+{
+    g_cfg.screen_off_vol = allow;
+}
+
+void shelf_keys_set_screen_off_play(bool allow)
+{
+    g_cfg.screen_off_play = allow;
+}
+
+bool shelf_keys_is_hold(void)
+{
+    return g_hold_locked;
+}
+
+void shelf_keys_set_hold(bool hold)
+{
+    if (g_hold_locked == hold) return;
+    g_hold_locked = hold;
+    shelf_log("keys: hold %s", g_hold_locked ? "locked" : "unlocked");
+}
+
+bool shelf_keys_toggle_hold(void)
+{
+    shelf_keys_set_hold(!g_hold_locked);
+    return g_hold_locked;
+}
+
+bool shelf_keys_action_allowed_screen_off(shelf_key_action_t action)
+{
+    if (g_hold_locked) return false;
+    switch (action) {
+    case SHELF_ACT_VOL_UP:
+    case SHELF_ACT_VOL_DOWN:
+        return g_cfg.screen_off_vol;
+    case SHELF_ACT_PLAY_PAUSE:
+    case SHELF_ACT_NEXT:
+    case SHELF_ACT_PREV:
+    case SHELF_ACT_SEEK_FWD:
+    case SHELF_ACT_SEEK_BACK:
+        return g_cfg.screen_off_play;
+    default:
+        return false;
+    }
+}
+
 void shelf_keys_load_config(void)
 {
     set_defaults(&g_cfg);
@@ -138,6 +189,14 @@ void shelf_keys_load_config(void)
         *eq = '\0';
         const char * key = line;
         const char * val = eq + 1;
+        if (strcmp(key, "screen_off_vol") == 0) {
+            g_cfg.screen_off_vol = atoi(val) != 0;
+            continue;
+        }
+        if (strcmp(key, "screen_off_play") == 0) {
+            g_cfg.screen_off_play = atoi(val) != 0;
+            continue;
+        }
         for (int k = 0; k < SHELF_KEY_COUNT; k++) {
             char prefix[32];
             int n = snprintf(prefix, sizeof(prefix), "%s_", key_names[k]);
@@ -166,6 +225,8 @@ bool shelf_keys_save_config(void)
         fprintf(f, "%s_double=%s\n", key_names[k], shelf_key_action_name(g_cfg.double_tap[k]));
         fprintf(f, "%s_hold=%s\n", key_names[k], shelf_key_action_name(g_cfg.hold[k]));
     }
+    fprintf(f, "screen_off_vol=%d\n", g_cfg.screen_off_vol ? 1 : 0);
+    fprintf(f, "screen_off_play=%d\n", g_cfg.screen_off_play ? 1 : 0);
     fflush(f);
     fclose(f);
     return rename(tmp, path) == 0;
@@ -285,6 +346,7 @@ static void emit_action(const shelf_keys_config_t * cfg, shelf_key_action_t act,
                         shelf_key_t key, bool hold, int repeat,
                         void (*cb)(const shelf_key_event_t *, void *), void * user)
 {
+    (void) cfg;
     if (!cb || act == SHELF_ACT_NONE) return;
     shelf_key_event_t ev;
     ev.action = act;
@@ -421,7 +483,8 @@ void shelf_keys_poll(uint32_t now_ms, void (*cb)(const shelf_key_event_t *, void
             s->next_repeat = now_ms + s->repeat_ms;
         } else if (s->held && s->hold_fired && g_cfg.hold[k] != SHELF_ACT_NONE &&
                    s->repeat_ms > 0 && now_ms >= s->next_repeat &&
-                   g_cfg.hold[k] != SHELF_ACT_POWER_OFF) {
+                   g_cfg.hold[k] != SHELF_ACT_POWER_OFF &&
+                   g_cfg.hold[k] != SHELF_ACT_KEY_LOCK) {
             int repeat = 1;
             while (now_ms >= s->next_repeat + s->repeat_ms && repeat < 8) {
                 repeat++;

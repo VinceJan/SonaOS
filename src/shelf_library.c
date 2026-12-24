@@ -141,14 +141,24 @@ static bool file_list_add(file_list_t * list, const char * path, const struct st
     return true;
 }
 
-static void scan_root(const char * dir, int depth, file_list_t * list, file_list_t * cues);
+typedef struct {
+    shelf_library_progress_cb_t cb;
+    void * user;
+    bool aborted;
+} scan_progress_t;
 
-static void scan_directory(const char * dir, int depth, file_list_t * list, file_list_t * cues)
+static void scan_root(const char * dir, int depth, file_list_t * list, file_list_t * cues,
+                      scan_progress_t * prog);
+
+static void scan_directory(const char * dir, int depth, file_list_t * list, file_list_t * cues,
+                           scan_progress_t * prog)
 {
+    if (prog && prog->aborted) return;
     DIR * d = opendir(dir);
     if (!d) return;
     struct dirent * ent;
     while ((ent = readdir(d)) != NULL) {
+        if (prog && prog->aborted) break;
         if (ent->d_name[0] == '.') continue;
         char full[SHELF_PATH_LEN];
         if (snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name) >= (int) sizeof(full))
@@ -156,21 +166,30 @@ static void scan_directory(const char * dir, int depth, file_list_t * list, file
         struct stat st;
         if (lstat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (depth + 1 <= LIBRARY_MAX_DEPTH) scan_directory(full, depth + 1, list, cues);
+            if (depth + 1 <= LIBRARY_MAX_DEPTH) scan_directory(full, depth + 1, list, cues, prog);
         } else if (S_ISREG(st.st_mode)) {
             char fmt[8];
             const char * name = strrchr(full, '/');
             name = name ? name + 1 : full;
             const char * dot = strrchr(name, '.');
             file_list_t * target = NULL;
-            if (audio_format(name, fmt))
+            bool is_audio = false;
+            if (audio_format(name, fmt)) {
                 target = list;
-            else if (dot && strcasecmp(dot, ".cue") == 0)
+                is_audio = true;
+            } else if (dot && strcasecmp(dot, ".cue") == 0) {
                 target = cues;
+            }
             if (target) {
                 if (!file_list_add(target, full, &st)) {
                     shelf_log("library: out of memory while collecting files");
                     break;
+                }
+                if (is_audio && prog && prog->cb && (list->count % 20) == 0) {
+                    if (!prog->cb(list->count, prog->user)) {
+                        prog->aborted = true;
+                        break;
+                    }
                 }
             }
         }
@@ -178,14 +197,16 @@ static void scan_directory(const char * dir, int depth, file_list_t * list, file
     closedir(d);
 }
 
-static void scan_root(const char * dir, int depth, file_list_t * list, file_list_t * cues)
+static void scan_root(const char * dir, int depth, file_list_t * list, file_list_t * cues,
+                      scan_progress_t * prog)
 {
+    if (prog && prog->aborted) return;
     struct stat st;
     if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
         shelf_log("library: cannot read %s: %s", dir, strerror(errno));
         return;
     }
-    scan_directory(dir, depth, list, cues);
+    scan_directory(dir, depth, list, cues, prog);
 }
 
 static int scan_file_path_cmp(const void * a, const void * b)
@@ -658,6 +679,13 @@ void shelf_library_free(shelf_library_t * library)
 
 bool shelf_library_scan(shelf_library_t * library)
 {
+    return shelf_library_scan_ex(library, NULL, NULL);
+}
+
+bool shelf_library_scan_ex(shelf_library_t * library,
+                           shelf_library_progress_cb_t progress_cb,
+                           void * user)
+{
     if (!library) return false;
 
     char shelf_music[SHELF_PATH_LEN];
@@ -665,13 +693,32 @@ bool shelf_library_scan(shelf_library_t * library)
     const char * card_music = getenv("SHELF_CARD_MUSIC");
     if (!card_music || !card_music[0]) card_music = "/card/Music";
 
+    scan_progress_t prog;
+    prog.cb = progress_cb;
+    prog.user = user;
+    prog.aborted = false;
+
     file_list_t files, cues;
     memset(&files, 0, sizeof(files));
     memset(&cues, 0, sizeof(cues));
     path_list_t refs;
     memset(&refs, 0, sizeof(refs));
-    scan_root(card_music, 0, &files, &cues);
-    scan_root(shelf_music, 0, &files, &cues);
+    scan_root(card_music, 0, &files, &cues, &prog);
+    scan_root(shelf_music, 0, &files, &cues, &prog);
+    if (prog.aborted) {
+        free(files.items);
+        free(cues.items);
+        path_list_free(&refs);
+        return false;
+    }
+    if (prog.cb && files.count > 0) {
+        if (!prog.cb(files.count, prog.user)) {
+            free(files.items);
+            free(cues.items);
+            path_list_free(&refs);
+            return false;
+        }
+    }
     if (files.count > 0)
         qsort(files.items, (size_t) files.count, sizeof(files.items[0]), scan_file_path_cmp);
     if (cues.count > 0)
@@ -738,6 +785,21 @@ bool shelf_library_scan(shelf_library_t * library)
             final_cap = ncap;
         }
         final[final_count++] = t;
+        if (prog.cb && ((i + 1) % 20 == 0 || i + 1 == files.count)) {
+            if (!prog.cb(final_count, prog.user)) {
+                prog.aborted = true;
+                break;
+            }
+        }
+    }
+
+    if (prog.aborted) {
+        free(final);
+        free(cached);
+        free(files.items);
+        free(cue_tracks);
+        path_list_free(&refs);
+        return false;
     }
 
     int removed = cached_count - used_cache;

@@ -25,7 +25,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+
+/* Implemented by v2-shell in src/shelf_ui.c */
+extern void shelf_ui_screen_off(void);
+extern void shelf_ui_register_back_handler(bool (*fn)(void));
+
+/* Cross-module entry point called by shelf_ui_open_settings_page() */
+void shelf_settings_request_subpage(const char * page_id);
 
 enum {
     PAGE_ROOT = 0,
@@ -72,8 +80,12 @@ static const char * const g_output_icons[] = {"speaker", "usb", "bluetooth"};
 static lv_obj_t * g_root;
 static lv_obj_t * g_volume_slider;
 static lv_obj_t * g_volume_value;
+static lv_obj_t * g_max_vol_slider;
+static lv_obj_t * g_max_vol_value;
+static lv_obj_t * g_boot_vol_chips[5];
 static lv_obj_t * g_rgain_rows[3];
 static lv_obj_t * g_rgain_checks[3];
+static shelf_switch_t g_play_autopause_sw;
 static lv_obj_t * g_output_rows[3];
 static lv_obj_t * g_output_checks[3];
 static lv_obj_t * g_output_subs[3];
@@ -83,11 +95,21 @@ static lv_obj_t * g_style_rows[3];
 static lv_obj_t * g_style_checks[3];
 static lv_obj_t * g_wps_rows[SHELF_WPS_COUNT];
 static lv_obj_t * g_wps_checks[SHELF_WPS_COUNT];
+static shelf_switch_t g_key_off_vol_sw;
+static shelf_switch_t g_key_off_play_sw;
+static shelf_switch_t g_key_hold_sw;
 static lv_obj_t * g_key_action_labels[SHELF_KEY_COUNT][3];
 static lv_obj_t * g_search_ta;
 static lv_obj_t * g_search_results;
 static lv_obj_t * g_root_groups;
 static lv_obj_t * g_set_scroll;
+
+/* Top-layer toast & shared confirm dialog */
+static lv_obj_t * g_toast_pill;
+static lv_obj_t * g_toast_lbl;
+static uint32_t g_toast_hide_at;
+static lv_obj_t * g_confirm_modal;
+static char g_requested_subpage[32];
 
 static const unsigned g_artist_pill_bits[10] = {
     SHELF_ARTIST_SEP_SEMICOLON, SHELF_ARTIST_SEP_SLASH, SHELF_ARTIST_SEP_AMPERSAND,
@@ -109,6 +131,9 @@ static shelf_switch_t g_wifi_switch;
 static lv_obj_t * g_wifi_sub_lbl;
 static lv_obj_t * g_wifi_status_lbl;
 static lv_obj_t * g_wifi_hint_lbl;
+static lv_obj_t * g_wifi_scan_btn;
+static lv_obj_t * g_wifi_disconnect_btn;
+static lv_obj_t * g_wifi_forget_btn;
 static lv_obj_t * g_wifi_list;
 static lv_obj_t * g_wifi_modal;
 static lv_obj_t * g_wifi_modal_input;
@@ -132,10 +157,13 @@ static lv_obj_t * g_bt_now_play_lbl;
 static lv_obj_t * g_bt_art_img;
 static lv_obj_t * g_bt_art_ph;
 static lv_obj_t * g_bt_scan_row;
+static lv_obj_t * g_bt_scan_btn;
+static char g_bt_pending_remove_mac[18];
 static uint16_t * g_bt_art_pixels;
 static lv_image_dsc_t g_bt_art_dsc;
 static char g_bt_art_shown[180];
 static bool g_bt_now_shown;
+static bool g_bt_dac_connected_shown;
 static uint32_t g_bt_sig;
 static shelf_bt_state_t g_bt_ui;
 static int g_last_audio_sel = -2;
@@ -167,12 +195,19 @@ static lv_obj_t * g_otg_list;
 static uint32_t g_otg_sig;
 static shelf_otg_state_t g_otg_ui;
 
-/* Lockscreen & Display subpages state */
+/* Lockscreen, Display & About subpages state */
 static shelf_switch_t g_lock_switch;
 static lv_obj_t * g_lock_sub_lbl;
 static lv_obj_t * g_bright_slider;
 static lv_obj_t * g_bright_value;
 static lv_obj_t * g_bright_chips[4];
+static lv_obj_t * g_auto_off_chips[5];
+static lv_obj_t * g_idle_shut_chips[4];
+
+static bool g_about_tech_open;
+static lv_obj_t * g_about_tech_card;
+static lv_obj_t * g_about_tech_body;
+static lv_obj_t * g_about_tech_state_lbl;
 
 static void build_root_page(void);
 static bool is_group_page(int page);
@@ -238,12 +273,70 @@ static lv_obj_t * make_radio_check(lv_obj_t * parent, int x, int y, uint32_t col
     return ic;
 }
 
+static void settings_toast_hide(void)
+{
+    if (g_toast_pill) {
+        lv_obj_delete(g_toast_pill);
+        g_toast_pill = NULL;
+    }
+    g_toast_lbl = NULL;
+    g_toast_hide_at = 0;
+}
+
+static void settings_show_toast(const char * text)
+{
+    if (!text || !text[0]) return;
+    lv_obj_t * top = lv_layer_top();
+    if (!top) return;
+
+    if (!g_toast_pill) {
+        g_toast_pill = lv_obj_create(top);
+        lv_obj_remove_style_all(g_toast_pill);
+        lv_obj_set_style_bg_color(g_toast_pill, lv_color_hex(SHELF_COL_INK_PILL), 0);
+        lv_obj_set_style_bg_opa(g_toast_pill, 245, 0);
+        lv_obj_set_style_radius(g_toast_pill, SHELF_RAD_PILL, 0);
+        lv_obj_set_style_border_width(g_toast_pill, 1, 0);
+        lv_obj_set_style_border_color(g_toast_pill, lv_color_hex(SHELF_DARK_OUTLINE), 0);
+        lv_obj_set_style_border_opa(g_toast_pill, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_hor(g_toast_pill, 22, 0);
+        lv_obj_set_style_pad_ver(g_toast_pill, 10, 0);
+        lv_obj_set_size(g_toast_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_max_width(g_toast_pill, 400, 0);
+        lv_obj_clear_flag(g_toast_pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(g_toast_pill, LV_OBJ_FLAG_SCROLLABLE);
+
+        g_toast_lbl = shelf_ui_label(g_toast_pill, text, SHELF_FONT_BODY, SHELF_DARK_ON_SURFACE);
+        lv_obj_center(g_toast_lbl);
+    } else if (g_toast_lbl) {
+        lv_label_set_text(g_toast_lbl, text);
+    }
+    lv_obj_align(g_toast_pill, LV_ALIGN_TOP_MID, 0, 52);
+    lv_obj_move_foreground(g_toast_pill);
+    g_toast_hide_at = lv_tick_get() + 2000;
+}
+
+static void confirm_close_modal(void)
+{
+    if (g_confirm_modal) {
+        lv_obj_delete(g_confirm_modal);
+        g_confirm_modal = NULL;
+    }
+    g_bt_pending_remove_mac[0] = '\0';
+}
+
+static void confirm_cancel_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    confirm_close_modal();
+}
+
 static void set_radio_row_state(lv_obj_t * row, lv_obj_t * check, bool selected)
 {
     if (row) {
-        lv_obj_set_style_bg_color(row, lv_color_hex(selected ? SHELF_COL_PRIMARY_CONTAINER
+        /* Opaque pre-mixed tint eliminates LVGL RGB565 y=24px corner-clip seam */
+        lv_obj_set_style_bg_color(row, lv_color_hex(selected ? SHELF_COL_ROW_SEL_WARM
                                                              : SHELF_COL_SURFACE_CARD), 0);
-        lv_obj_set_style_bg_opa(row, selected ? 110 : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(row, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
     if (check) {
         if (selected) lv_obj_remove_flag(check, LV_OBJ_FLAG_HIDDEN);
@@ -319,12 +412,9 @@ static void format_item_summary(int page, char * out, size_t len)
     case PAGE_ARTIST:
         snprintf(out, len, shelf_artist_split_artists() ? "拆分开启" : "未拆分");
         break;
-    case PAGE_MUSIC_UI: {
-        int s = shelf_music_style_get();
-        snprintf(out, len, s == SHELF_MUSIC_STYLE_QQ ? "QQ 风格" :
-                           s == SHELF_MUSIC_STYLE_CLASSIC ? "经典列表" : "苹果风格");
+    case PAGE_MUSIC_UI:
+        snprintf(out, len, "%s", shelf_music_style_title(shelf_music_style_get()));
         break;
-    }
     case PAGE_WPS:
         snprintf(out, len, "%s", shelf_wps_title(shelf_wps_get()));
         break;
@@ -354,7 +444,7 @@ static void format_item_summary(int page, char * out, size_t len)
         snprintf(out, len, "亮度 %d%%", shelf_power_brightness_get());
         break;
     case PAGE_KEYS:
-        snprintf(out, len, "5 键自定义");
+        snprintf(out, len, shelf_keys_is_hold() ? "HOLD 已锁定" : "5 键自定义");
         break;
     case PAGE_LOCK:
         snprintf(out, len, shelf_lockscreen_enabled_get() ? "自动锁定" : "仅熄屏");
@@ -413,8 +503,12 @@ static void clear_widget_ptrs(void)
 {
     g_volume_slider = NULL;
     g_volume_value = NULL;
+    g_max_vol_slider = NULL;
+    g_max_vol_value = NULL;
+    memset(g_boot_vol_chips, 0, sizeof(g_boot_vol_chips));
     memset(g_rgain_rows, 0, sizeof(g_rgain_rows));
     memset(g_rgain_checks, 0, sizeof(g_rgain_checks));
+    memset(&g_play_autopause_sw, 0, sizeof(g_play_autopause_sw));
     memset(g_output_rows, 0, sizeof(g_output_rows));
     memset(g_output_checks, 0, sizeof(g_output_checks));
     memset(g_output_subs, 0, sizeof(g_output_subs));
@@ -424,16 +518,24 @@ static void clear_widget_ptrs(void)
     memset(g_style_checks, 0, sizeof(g_style_checks));
     memset(g_wps_rows, 0, sizeof(g_wps_rows));
     memset(g_wps_checks, 0, sizeof(g_wps_checks));
+    memset(&g_key_off_vol_sw, 0, sizeof(g_key_off_vol_sw));
+    memset(&g_key_off_play_sw, 0, sizeof(g_key_off_play_sw));
+    memset(&g_key_hold_sw, 0, sizeof(g_key_hold_sw));
     memset(g_key_action_labels, 0, sizeof(g_key_action_labels));
     g_search_ta = NULL;
     g_search_results = NULL;
     g_root_groups = NULL;
     g_set_scroll = NULL;
+    g_confirm_modal = NULL;
+    g_bt_pending_remove_mac[0] = '\0';
 
     memset(&g_wifi_switch, 0, sizeof(g_wifi_switch));
     g_wifi_sub_lbl = NULL;
     g_wifi_status_lbl = NULL;
     g_wifi_hint_lbl = NULL;
+    g_wifi_scan_btn = NULL;
+    g_wifi_disconnect_btn = NULL;
+    g_wifi_forget_btn = NULL;
     g_wifi_list = NULL;
     g_wifi_modal = NULL;
     g_wifi_modal_input = NULL;
@@ -454,7 +556,9 @@ static void clear_widget_ptrs(void)
     g_bt_art_img = NULL;
     g_bt_art_ph = NULL;
     g_bt_scan_row = NULL;
+    g_bt_scan_btn = NULL;
     g_bt_now_shown = false;
+    g_bt_dac_connected_shown = false;
     g_bt_art_shown[0] = '\0';
     g_bt_sig = 0;
 
@@ -468,24 +572,39 @@ static void clear_widget_ptrs(void)
     g_bright_slider = NULL;
     g_bright_value = NULL;
     memset(g_bright_chips, 0, sizeof(g_bright_chips));
+    memset(g_auto_off_chips, 0, sizeof(g_auto_off_chips));
+    memset(g_idle_shut_chips, 0, sizeof(g_idle_shut_chips));
+
+    g_about_tech_open = false;
+    g_about_tech_card = NULL;
+    g_about_tech_body = NULL;
+    g_about_tech_state_lbl = NULL;
 }
 
-static void switch_page_async(void * user_data)
+static int resolve_subpage_id(const char * page_id)
 {
-    (void) user_data;
-    if (!g_root || g_pending_page < 0) return;
-    int page = g_pending_page;
-    g_pending_page = -1;
-    if (page == g_page) return;
+    if (!page_id || !page_id[0]) return PAGE_ROOT;
+    if (strcmp(page_id, "eq") == 0) return PAGE_EQ;
+    if (strcmp(page_id, "peq") == 0) return PAGE_PEQ;
+    if (strcmp(page_id, "mseb") == 0) return PAGE_MSEB;
+    if (strcmp(page_id, "fx") == 0) return PAGE_FX;
+    if (strcmp(page_id, "audio") == 0) return PAGE_AUDIO;
+    if (strcmp(page_id, "play") == 0) return PAGE_PLAY;
+    if (strcmp(page_id, "artist") == 0) return PAGE_ARTIST;
+    if (strcmp(page_id, "music_ui") == 0) return PAGE_MUSIC_UI;
+    if (strcmp(page_id, "wps") == 0) return PAGE_WPS;
+    if (strcmp(page_id, "keys") == 0) return PAGE_KEYS;
+    if (strcmp(page_id, "wifi") == 0) return PAGE_WIFI;
+    if (strcmp(page_id, "bt") == 0) return PAGE_BT;
+    if (strcmp(page_id, "otg") == 0) return PAGE_OTG;
+    if (strcmp(page_id, "lock") == 0) return PAGE_LOCK;
+    if (strcmp(page_id, "display") == 0) return PAGE_DISPLAY;
+    if (strcmp(page_id, "about") == 0) return PAGE_ABOUT;
+    return PAGE_ROOT;
+}
 
-    g_page = page;
-    shelf_ime_hide();
-    shelf_eq_ui_reset();
-    shelf_fx_ui_reset();
-    lv_obj_clean(g_root);
-    clear_widget_ptrs();
-    g_last_refresh = lv_tick_get();
-
+static void build_current_page(void)
+{
     if (g_page == PAGE_EQ) build_eq_page();
     else if (g_page == PAGE_PEQ) build_peq_page();
     else if (g_page == PAGE_MSEB) build_mseb_page();
@@ -504,6 +623,25 @@ static void switch_page_async(void * user_data)
     else if (g_page == PAGE_ABOUT) build_about_page();
     else if (is_group_page(g_page)) build_group_page(g_page - PAGE_GROUP_AUDIO);
     else build_root_page();
+}
+
+static void switch_page_async(void * user_data)
+{
+    (void) user_data;
+    if (!g_root || g_pending_page < 0) return;
+    int page = g_pending_page;
+    g_pending_page = -1;
+    if (page == g_page) return;
+
+    g_page = page;
+    shelf_ime_hide();
+    shelf_eq_ui_reset();
+    shelf_fx_ui_reset();
+    lv_obj_clean(g_root);
+    clear_widget_ptrs();
+    g_last_refresh = lv_tick_get();
+
+    build_current_page();
 
     shelf_anim_page_fade(g_root);
 }
@@ -513,6 +651,22 @@ static void request_page(int page)
     if (!g_root || page == g_page) return;
     g_pending_page = page;
     lv_async_call(switch_page_async, NULL);
+}
+
+void shelf_settings_request_subpage(const char * page_id)
+{
+    if (!page_id || !page_id[0]) {
+        g_requested_subpage[0] = '\0';
+        return;
+    }
+    if (g_root) {
+        int target = resolve_subpage_id(page_id);
+        g_back_page = PAGE_ROOT;
+        g_requested_subpage[0] = '\0';
+        request_page(target);
+    } else {
+        snprintf(g_requested_subpage, sizeof(g_requested_subpage), "%s", page_id);
+    }
 }
 
 static bool is_group_page(int page)
@@ -568,17 +722,17 @@ static const setting_item_t g_setting_items[] = {
     {CAT_AUDIO,   "tune",           "参数均衡", PAGE_PEQ,      "peq equalizer 十段 频率 曲线"},
     {CAT_AUDIO,   "waves",          "MSEB",     PAGE_MSEB,     "音色 低音 人声 温度"},
     {CAT_AUDIO,   "surround_sound", "音质增强", PAGE_FX,       "交叉馈送 哈斯 低音 抗疲劳 淡入淡出 声场"},
-    {CAT_AUDIO,   "speaker",        "音频输出", PAGE_AUDIO,    "音量 输出 usb dac 扬声器 耳机"},
-    {CAT_MUSIC,   "balance",        "播放",     PAGE_PLAY,     "音量平衡 replaygain 增益"},
+    {CAT_AUDIO,   "speaker",        "音频输出", PAGE_AUDIO,    "音量 输出 usb dac 扬声器 耳机 最大音量 开机音量"},
+    {CAT_MUSIC,   "balance",        "播放",     PAGE_PLAY,     "音量平衡 replaygain 增益 自动暂停 扫描 曲库"},
     {CAT_MUSIC,   "groups",         "歌手",     PAGE_ARTIST,   "艺术家 拆分 分隔符"},
-    {CAT_MUSIC,   "palette",        "音乐界面", PAGE_MUSIC_UI, "欢迎页 风格 外观 苹果 qq"},
+    {CAT_MUSIC,   "palette",        "音乐界面", PAGE_MUSIC_UI, "欢迎页 风格 外观 杂志 海报 经典"},
     {CAT_MUSIC,   "queue_music",    "播放界面", PAGE_WPS,      "wps 封面 歌词 播放器 布局"},
-    {CAT_SYSTEM,  "keyboard",       "按键设置", PAGE_KEYS,     "按键 手势 电源 音量 双击 长按"},
+    {CAT_SYSTEM,  "keyboard",       "按键设置", PAGE_KEYS,     "按键 手势 电源 音量 双击 长按 熄屏 锁定 hold"},
     {CAT_CONNECT, "wifi",           "无线网络", PAGE_WIFI,     "wifi 无线 网络 wlan 热点 密码"},
     {CAT_CONNECT, "bluetooth",      "蓝牙",     PAGE_BT,       "bt 蓝牙 耳机 音箱 dac 配对 发射"},
     {CAT_CONNECT, "usb",            "USB OTG",  PAGE_OTG,      "otg usb u盘 移动硬盘 外接 存储"},
     {CAT_SYSTEM,  "lock",           "锁屏",     PAGE_LOCK,     "锁屏 解锁 息屏 电源键 时钟"},
-    {CAT_SYSTEM,  "brightness_6",   "显示",     PAGE_DISPLAY,  "亮度 屏幕 背光 息屏 显示"},
+    {CAT_SYSTEM,  "brightness_6",   "显示",     PAGE_DISPLAY,  "亮度 屏幕 背光 息屏 自动熄屏 关机 显示"},
     {CAT_SYSTEM,  "info",           "关于本机", PAGE_ABOUT,    "关于 版本 内存 hiby r1 shelf os 系统信息"},
 };
 #define SETTING_ITEM_COUNT ((int) (sizeof(g_setting_items) / sizeof(g_setting_items[0])))
@@ -801,11 +955,14 @@ static void volume_changed_cb(lv_event_t * e)
     shelf_audioc_command("set_volume %d", v);
 }
 
+static const int g_boot_vol_presets[5] = {0, 30, 40, 50, 60};
+
 static void audio_output_refresh(void)
 {
     shelf_audioc_state_t st;
     bool ok = shelf_audioc_read_state(&st);
-    int sel = -1;
+    /* Always default cleanly to 内置音频 (0) when audioc state is unavailable */
+    int sel = 0;
     if (ok) {
         if (strcmp(st.output, "usb_dac") == 0) sel = 1;
         else if (strcmp(st.output, "bluetooth") == 0) sel = 2;
@@ -849,6 +1006,7 @@ static void output_cb(lv_event_t * e)
     if (idx == 1) {
         shelf_audioc_state_t st;
         if (!shelf_audioc_read_state(&st) || !st.usb_dac) {
+            settings_show_toast("未检测到 USB DAC");
             audio_output_refresh();
             return;
         }
@@ -857,6 +1015,7 @@ static void output_cb(lv_event_t * e)
         shelf_bt_state_t bt;
         shelf_bt_get_state(&bt);
         if (!bt.audio_connected || bt.dac_mode) {
+            settings_show_toast(bt.dac_mode ? "请先关闭蓝牙 DAC 接收模式" : "请先连接蓝牙耳机");
             audio_output_refresh();
             return;
         }
@@ -866,22 +1025,55 @@ static void output_cb(lv_event_t * e)
     audio_output_refresh();
 }
 
+static void max_vol_changed_cb(lv_event_t * e)
+{
+    (void) e;
+    if (!g_max_vol_slider || !g_max_vol_value) return;
+    int v = (int) lv_slider_get_value(g_max_vol_slider);
+    char text[16];
+    snprintf(text, sizeof(text), "%d%%", v);
+    lv_label_set_text(g_max_vol_value, text);
+    shelf_audioc_set_max_volume(v);
+    if (g_volume_slider && lv_slider_get_value(g_volume_slider) > v) {
+        lv_slider_set_value(g_volume_slider, v, LV_ANIM_OFF);
+        if (g_volume_value) lv_label_set_text(g_volume_value, text);
+    }
+}
+
+static void boot_vol_chip_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int limit = (int) (intptr_t) lv_event_get_user_data(e);
+    shelf_audioc_set_boot_volume_limit(limit);
+    for (int i = 0; i < 5; i++) {
+        shelf_ui_chip_set_selected(g_boot_vol_chips[i], g_boot_vol_presets[i] == limit);
+    }
+}
+
 static void build_audio_page(void)
 {
-    build_header("音频输出", "系统音量与输出路由");
+    build_header("音频输出", "系统音量、输出路由与听力保护");
+
+    lv_obj_t * sc = build_scroll_content();
 
     int volume = 60;
+    int max_vol = 100;
+    int boot_limit = 0;
     shelf_audioc_state_t state;
-    if (shelf_audioc_read_state(&state) && state.volume >= 0 && state.volume <= 100)
-        volume = state.volume;
+    if (shelf_audioc_read_state(&state)) {
+        if (state.volume >= 0 && state.volume <= 100) volume = state.volume;
+        if (state.max_volume >= 50 && state.max_volume <= 100) max_vol = state.max_volume;
+        if (state.boot_vol_limit == 0 || (state.boot_vol_limit >= 20 && state.boot_vol_limit <= 80))
+            boot_limit = state.boot_vol_limit;
+    }
 
     /* Volume Card */
-    lv_obj_t * vol_card = shelf_ui_card_group(g_root, 128, 122);
+    lv_obj_t * vol_card = shelf_ui_card_group(sc, 6, 122);
     make_cat_badge(vol_card, 16, 16, "volume_up", SHELF_COL_CAT_AUDIO_BG, SHELF_COL_CAT_AUDIO_FG);
 
     lv_obj_t * vl = shelf_ui_label(vol_card, "系统音量", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_obj_set_pos(vl, 64, 14);
-    lv_obj_t * vh = shelf_ui_label(vol_card, "全局音量 · 影响音乐和系统应用",
+    lv_obj_t * vh = shelf_ui_label(vol_card, "内置 / USB DAC / 蓝牙音量独立记忆",
                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(vh, 64, 38);
 
@@ -897,11 +1089,11 @@ static void build_audio_page(void)
                                       SHELF_COL_PRIMARY, volume_changed_cb, NULL);
 
     /* Output Route Group */
-    lv_obj_t * sec = shelf_ui_label(g_root, "输出设备", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-    lv_obj_set_pos(sec, 26, 266);
+    lv_obj_t * sec = shelf_ui_label(sc, "输出设备", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(sec, 26, 142);
 
     const int row_h = 78;
-    lv_obj_t * card = shelf_ui_card_group(g_root, 290, row_h * 3);
+    lv_obj_t * card = shelf_ui_card_group(sc, 164, row_h * 3);
     for (int i = 0; i < 3; i++) {
         lv_obj_t * row = shelf_ui_box(card, 0, i * row_h, SHELF_CONTENT_W, row_h);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
@@ -931,11 +1123,52 @@ static void build_audio_page(void)
         if (i < 2) shelf_ui_divider(row, 66, row_h - 1, SHELF_CONTENT_W - 82, false);
     }
 
-    lv_obj_t * out_hint = shelf_ui_label(g_root, "USB DAC 与蓝牙使用软件音量 · 切换输出不中断当前播放",
+    lv_obj_t * out_hint = shelf_ui_label(sc, "内置 / USB DAC / 蓝牙音量独立记忆 · 切换输出不中断播放",
                                          SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-    lv_obj_set_pos(out_hint, 26, 540);
+    lv_obj_set_pos(out_hint, 26, 408);
     lv_obj_set_width(out_hint, SHELF_CONTENT_W - 12);
     lv_label_set_long_mode(out_hint, LV_LABEL_LONG_WRAP);
+
+    /* Volume Protection Card (P1-3) */
+    lv_obj_t * psec = shelf_ui_label(sc, "听力保护", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(psec, 26, 442);
+
+    lv_obj_t * pcard = shelf_ui_card_group(sc, 464, 246);
+
+    lv_obj_t * ml = shelf_ui_label(pcard, "最大音量限制", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(ml, 18, 16);
+    lv_obj_t * ms = shelf_ui_label(pcard, "限制各输出通道最高音量（50%–100%）",
+                                   SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(ms, 18, 42);
+
+    char mtxt[16];
+    snprintf(mtxt, sizeof(mtxt), "%d%%", max_vol);
+    g_max_vol_value = shelf_ui_label(pcard, mtxt, SHELF_FONT_BODY_LG, SHELF_COL_PRIMARY);
+    lv_obj_set_pos(g_max_vol_value, 356, 22);
+    lv_obj_set_width(g_max_vol_value, 66);
+    lv_obj_set_style_text_align(g_max_vol_value, LV_TEXT_ALIGN_RIGHT, 0);
+
+    g_max_vol_slider = shelf_ui_slider(pcard, 18, 72, SHELF_CONTENT_W - 36, 36,
+                                       SHELF_SLIDER_PRECISION, 50, 100, max_vol,
+                                       SHELF_COL_PRIMARY, max_vol_changed_cb, NULL);
+
+    shelf_ui_divider(pcard, 18, 120, SHELF_CONTENT_W - 36, false);
+
+    lv_obj_t * btl = shelf_ui_label(pcard, "开机安全音量", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(btl, 18, 134);
+    lv_obj_t * bts = shelf_ui_label(pcard, "开机时若上次音量过高则自动回落至安全值",
+                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(bts, 18, 160);
+
+    static const char * const boot_lbls[5] = {"关闭", "30%", "40%", "50%", "60%"};
+    for (int i = 0; i < 5; i++) {
+        g_boot_vol_chips[i] = shelf_ui_chip(pcard, 14 + i * 83, 188, 79, 44,
+                                            boot_lbls[i], boot_limit == g_boot_vol_presets[i],
+                                            boot_vol_chip_cb,
+                                            (void *) (intptr_t) g_boot_vol_presets[i]);
+    }
+
+    shelf_ui_box(sc, 0, 722, 1, 24);
 
     g_last_audio_sel = -2;
     audio_output_refresh();
@@ -959,13 +1192,30 @@ static void rgain_cb(lv_event_t * e)
     rgain_apply_marks(idx);
 }
 
+static void play_autopause_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    bool next = !shelf_ui_switch_get(&g_play_autopause_sw);
+    shelf_audioc_set_auto_pause(next);
+    shelf_ui_switch_set(&g_play_autopause_sw, next, true);
+}
+
+static void play_rescan_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    shelf_audio_rescan();
+    settings_show_toast("已开始后台重新扫描曲库");
+}
+
 static void build_play_page(void)
 {
-    build_header("播放", "ReplayGain 音量平衡");
+    build_header("播放", "音量平衡、自动暂停与曲库扫描");
 
-    lv_obj_t * desc = shelf_ui_label(g_root, "按音频文件标签自动平衡不同曲目或专辑的响度",
+    lv_obj_t * sc = build_scroll_content();
+
+    lv_obj_t * desc = shelf_ui_label(sc, "ReplayGain · 按标签自动平衡不同曲目或专辑响度",
                                      SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-    lv_obj_set_pos(desc, 26, 128);
+    lv_obj_set_pos(desc, 26, 6);
 
     int sel = 0;
     shelf_audio_state_t st;
@@ -975,7 +1225,7 @@ static void build_play_page(void)
     }
 
     const int row_h = 84;
-    lv_obj_t * card = shelf_ui_card_group(g_root, 156, row_h * 3);
+    lv_obj_t * card = shelf_ui_card_group(sc, 30, row_h * 3);
     for (int i = 0; i < 3; i++) {
         lv_obj_t * row = shelf_ui_box(card, 0, i * row_h, SHELF_CONTENT_W, row_h);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
@@ -999,6 +1249,58 @@ static void build_play_page(void)
         set_radio_row_state(row, g_rgain_checks[i], i == sel);
         if (i < 2) shelf_ui_divider(row, 20, row_h - 1, SHELF_CONTENT_W - 40, false);
     }
+
+    /* Auto-Pause on Disconnect & Manual Library Rescan (P1-2, P1-7) */
+    lv_obj_t * psec = shelf_ui_label(sc, "播放保护与曲库", SHELF_FONT_CAPTION,
+                                     SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(psec, 26, 298);
+
+    bool auto_pause = true;
+    shelf_audioc_state_t ast;
+    if (shelf_audioc_read_state(&ast)) auto_pause = ast.auto_pause_disconnect;
+
+    const int pr_h = 74;
+    lv_obj_t * pcard = shelf_ui_card_group(sc, 322, pr_h * 2);
+
+    lv_obj_t * ap_row = shelf_ui_box(pcard, 0, 0, SHELF_CONTENT_W, pr_h);
+    lv_obj_add_flag(ap_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(ap_row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(ap_row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(ap_row, play_autopause_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t * ap_t = shelf_ui_label(ap_row, "断开输出自动暂停", SHELF_FONT_BODY_LG,
+                                     SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(ap_t, 20, 14);
+    lv_obj_t * ap_s = shelf_ui_label(ap_row, "拔出耳机、USB DAC 或断开蓝牙时自动暂停播放",
+                                     SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(ap_s, 20, 44);
+    lv_obj_set_size(ap_s, 336, 18);
+    lv_label_set_long_mode(ap_s, LV_LABEL_LONG_DOT);
+
+    shelf_ui_switch_create(&g_play_autopause_sw, ap_row, SHELF_CONTENT_W - 56 - 14, (pr_h - 48) / 2,
+                           auto_pause, SHELF_COL_PRIMARY, play_autopause_cb, NULL);
+    shelf_ui_divider(ap_row, 20, pr_h - 1, SHELF_CONTENT_W - 40, false);
+
+    lv_obj_t * rs_row = shelf_ui_box(pcard, 0, pr_h, SHELF_CONTENT_W, pr_h);
+    lv_obj_add_flag(rs_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(rs_row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(rs_row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(rs_row, play_rescan_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    make_cat_badge(rs_row, 16, (pr_h - 36) / 2, "refresh",
+                   SHELF_COL_CAT_MUSIC_BG, SHELF_COL_CAT_MUSIC_FG);
+    lv_obj_t * rs_t = shelf_ui_label(rs_row, "重新扫描曲库", SHELF_FONT_BODY_LG,
+                                     SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(rs_t, 66, 14);
+    lv_obj_t * rs_s = shelf_ui_label(rs_row, "刷新存储卡与外接存储新增曲目，不中断当前播放",
+                                     SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(rs_s, 66, 44);
+    lv_obj_set_size(rs_s, 324, 18);
+    lv_label_set_long_mode(rs_s, LV_LABEL_LONG_DOT);
+    shelf_ui_icon(rs_row, "chevron_right", SHELF_CONTENT_W - 34, (pr_h - 20) / 2, 20,
+                  SHELF_COL_ON_SURFACE_MUTED);
+
+    shelf_ui_box(sc, 0, 484, 1, 24);
 }
 
 /* =================================================== Artist Split Page */
@@ -1131,15 +1433,10 @@ static void build_music_ui_page(void)
                                      SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(desc, 26, 128);
 
-    static const char * const titles[3] = {
-        "苹果风格 Apple Music",
-        "QQ 音乐风格",
-        "经典列表",
-    };
     static const char * const subs[3] = {
-        "大标题随列表滚动收缩到顶部",
-        "彩色推荐卡片与胶囊标签",
-        "简洁列表 · 原有布局",
+        "大标题随列表滚动收缩到顶部，留白舒展",
+        "彩色推荐卡片与胶囊导航，层次分明",
+        "简洁紧凑列表，快速浏览曲库",
     };
     int sel = shelf_music_style_get();
     const int row_h = 84;
@@ -1152,8 +1449,8 @@ static void build_music_ui_page(void)
         lv_obj_add_event_cb(row, style_cb, LV_EVENT_SHORT_CLICKED, (void *) (intptr_t) i);
         g_style_rows[i] = row;
 
-        /* Direct child of row preserves settings-music-ui-qq preview hook */
-        lv_obj_t * title = shelf_ui_label(row, titles[i], SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+        lv_obj_t * title = shelf_ui_label(row, shelf_music_style_title(i),
+                                          SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
         lv_obj_set_pos(title, 20, 16);
 
         lv_obj_t * sub = shelf_ui_label(row, subs[i], SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
@@ -1256,17 +1553,97 @@ static void key_binding_cb(lv_event_t * e)
     key_binding_refresh_row(key, gesture);
 }
 
+static void key_off_vol_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    bool next = !shelf_keys_config()->screen_off_vol;
+    shelf_keys_set_screen_off_vol(next);
+    shelf_ui_switch_set(&g_key_off_vol_sw, next, true);
+}
+
+static void key_off_play_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    bool next = !shelf_keys_config()->screen_off_play;
+    shelf_keys_set_screen_off_play(next);
+    shelf_ui_switch_set(&g_key_off_play_sw, next, true);
+}
+
+static void key_hold_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    bool next = !shelf_keys_is_hold();
+    shelf_keys_set_hold(next);
+    shelf_ui_switch_set(&g_key_hold_sw, next, true);
+    settings_show_toast(next ? "按键已锁定 (HOLD)" : "已解除按键锁定");
+}
+
 static void build_keys_page(void)
 {
-    build_header("按键设置", "轻触每行循环切换物理按键动作");
+    build_header("按键设置", "熄屏盲操、口袋锁定与物理按键映射");
 
     lv_obj_t * sc = build_scroll_content();
+    const shelf_keys_config_t * cfg = shelf_keys_config();
+
+    /* Screen-Off Blind Ops & Pocket HOLD card (P0-6) */
+    int y = 6;
+    lv_obj_t * off_hdr = shelf_ui_label(sc, "熄屏按键响应", SHELF_FONT_CAPTION, SHELF_COL_PRIMARY);
+    lv_obj_set_pos(off_hdr, 26, y);
+    y += 22;
+
+    const int sw_row_h = 68;
+    lv_obj_t * off_card = shelf_ui_card_group(sc, y, sw_row_h * 3);
+
+    /* Row 0: Volume keys while screen off */
+    lv_obj_t * rv = shelf_ui_box(off_card, 0, 0, SHELF_CONTENT_W, sw_row_h);
+    lv_obj_add_flag(rv, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(rv, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(rv, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(rv, key_off_vol_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_t * rvt = shelf_ui_label(rv, "音量键", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(rvt, 20, 12);
+    lv_obj_t * rvs = shelf_ui_label(rv, "熄屏时静默调节音量，不点亮屏幕",
+                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(rvs, 20, 40);
+    shelf_ui_switch_create(&g_key_off_vol_sw, rv, SHELF_CONTENT_W - 56 - 14, (sw_row_h - 48) / 2,
+                           cfg->screen_off_vol, SHELF_COL_PRIMARY, key_off_vol_cb, NULL);
+    shelf_ui_divider(rv, 20, sw_row_h - 1, SHELF_CONTENT_W - 40, false);
+
+    /* Row 1: Play / Next / Prev keys while screen off */
+    lv_obj_t * rp = shelf_ui_box(off_card, 0, sw_row_h, SHELF_CONTENT_W, sw_row_h);
+    lv_obj_add_flag(rp, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(rp, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(rp, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(rp, key_off_play_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_t * rpt = shelf_ui_label(rp, "播放切歌键", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(rpt, 20, 12);
+    lv_obj_t * rps = shelf_ui_label(rp, "熄屏时控制播放暂停与切歌",
+                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(rps, 20, 40);
+    shelf_ui_switch_create(&g_key_off_play_sw, rp, SHELF_CONTENT_W - 56 - 14, (sw_row_h - 48) / 2,
+                           cfg->screen_off_play, SHELF_COL_PRIMARY, key_off_play_cb, NULL);
+    shelf_ui_divider(rp, 20, sw_row_h - 1, SHELF_CONTENT_W - 40, false);
+
+    /* Row 2: Pocket HOLD lock */
+    lv_obj_t * rh = shelf_ui_box(off_card, 0, sw_row_h * 2, SHELF_CONTENT_W, sw_row_h);
+    lv_obj_add_flag(rh, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(rh, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(rh, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(rh, key_hold_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_t * rht = shelf_ui_label(rh, "按键锁定 (HOLD)", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(rht, 20, 12);
+    lv_obj_t * rhs = shelf_ui_label(rh, "防误触模式，锁定时仅电源键可唤醒",
+                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(rhs, 20, 40);
+    shelf_ui_switch_create(&g_key_hold_sw, rh, SHELF_CONTENT_W - 56 - 14, (sw_row_h - 48) / 2,
+                           shelf_keys_is_hold(), SHELF_COL_WARNING, key_hold_cb, NULL);
+
+    y += sw_row_h * 3 + 20;
 
     static const char * const key_titles[SHELF_KEY_COUNT] = {
         "电源键", "播放键", "下一曲键", "音量 +", "音量 -"
     };
     static const char * const gesture_names[3] = {"单击", "双击", "长按"};
-    int y = 6;
     const int row_h = 56;
     for (int key = 0; key < SHELF_KEY_COUNT; key++) {
         lv_obj_t * heading = shelf_ui_label(sc, key_titles[key], SHELF_FONT_CAPTION,
@@ -1367,10 +1744,28 @@ static void wifi_disconnect_cb(lv_event_t * e)
     shelf_wifi_disconnect();
 }
 
+static void wifi_forget_confirm_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    confirm_close_modal();
+    shelf_wifi_forget_current();
+    settings_show_toast("已忘记当前网络");
+}
+
 static void wifi_forget_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    shelf_wifi_forget_current();
+    shelf_wifi_state_t st;
+    shelf_wifi_get_state(&st);
+    if (!st.associated || st.busy) return;
+
+    confirm_close_modal();
+    char body[160];
+    snprintf(body, sizeof(body),
+             "将移除已保存的网络「%s」，下次连接需重新输入密码。",
+             st.ssid[0] ? st.ssid : "当前网络");
+    g_confirm_modal = shelf_ui_confirm_dialog(g_root, "忘记网络？", body, "忘记", true,
+                                              wifi_forget_confirm_cb, confirm_cancel_cb, NULL);
 }
 
 static void wifi_ap_clicked_cb(lv_event_t * e)
@@ -1451,6 +1846,11 @@ static void wifi_refresh_ui(bool force)
         set_label_changed(g_wifi_hint_lbl, msg);
     }
 
+    /* Disable destructive / disconnect actions when no WiFi network is connected (P0-7) */
+    if (g_wifi_scan_btn) shelf_ui_set_disabled(g_wifi_scan_btn, !st.enabled || st.busy);
+    if (g_wifi_disconnect_btn) shelf_ui_set_disabled(g_wifi_disconnect_btn, !st.associated || st.busy);
+    if (g_wifi_forget_btn) shelf_ui_set_disabled(g_wifi_forget_btn, !st.associated || st.busy);
+
     uint32_t sig = wifi_calc_sig(&st);
     if (!force && sig == g_wifi_sig) return;
     g_wifi_sig = sig;
@@ -1485,8 +1885,8 @@ static void wifi_refresh_ui(bool force)
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
         if (cur) {
-            lv_obj_set_style_bg_color(row, lv_color_hex(SHELF_COL_SECONDARY_CONTAINER), 0);
-            lv_obj_set_style_bg_opa(row, 130, 0);
+            lv_obj_set_style_bg_color(row, lv_color_hex(SHELF_COL_ROW_SEL_TEAL), 0);
+            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         }
         lv_obj_add_style(row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, wifi_ap_clicked_cb, LV_EVENT_SHORT_CLICKED,
@@ -1573,12 +1973,12 @@ static void build_wifi_page(void)
     lv_label_set_long_mode(g_wifi_status_lbl, LV_LABEL_LONG_DOT);
 
     /* Action buttons (>=44px tall, crisp contrast) */
-    shelf_ui_button(g_root, 20, 240, 152, 44, SHELF_BTN_FILLED, "refresh", "扫描 WiFi",
-                    wifi_scan_cb, NULL);
-    shelf_ui_button(g_root, 182, 240, 114, 44, SHELF_BTN_SECONDARY, NULL, "断开",
-                    wifi_disconnect_cb, NULL);
-    shelf_ui_button(g_root, 306, 240, 154, 44, SHELF_BTN_OUTLINED, NULL, "忘记网络",
-                    wifi_forget_cb, NULL);
+    g_wifi_scan_btn = shelf_ui_button(g_root, 20, 240, 152, 44, SHELF_BTN_FILLED,
+                                      "refresh", "扫描 WiFi", wifi_scan_cb, NULL);
+    g_wifi_disconnect_btn = shelf_ui_button(g_root, 182, 240, 114, 44, SHELF_BTN_SECONDARY,
+                                            NULL, "断开", wifi_disconnect_cb, NULL);
+    g_wifi_forget_btn = shelf_ui_button(g_root, 306, 240, 154, 44, SHELF_BTN_OUTLINED,
+                                        NULL, "忘记网络", wifi_forget_cb, NULL);
 
     g_wifi_hint_lbl = shelf_ui_label(g_root, "", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(g_wifi_hint_lbl, 26, 296);
@@ -1654,12 +2054,34 @@ static void bt_dev_clicked_cb(lv_event_t * e)
     shelf_bt_device_action(g_bt_ui.devs[idx].mac);
 }
 
+static void bt_remove_confirm_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    char mac[18];
+    snprintf(mac, sizeof(mac), "%s", g_bt_pending_remove_mac);
+    confirm_close_modal();
+    if (mac[0]) {
+        shelf_bt_remove_device(mac);
+        settings_show_toast("已取消设备配对");
+    }
+}
+
 static void bt_dev_remove_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= g_bt_ui.dev_count) return;
-    shelf_bt_remove_device(g_bt_ui.devs[idx].mac);
+    const shelf_bt_dev_t * d = &g_bt_ui.devs[idx];
+    if (!d->paired) return;
+
+    confirm_close_modal();
+    snprintf(g_bt_pending_remove_mac, sizeof(g_bt_pending_remove_mac), "%s", d->mac);
+    char body[160];
+    snprintf(body, sizeof(body),
+             "将取消与「%s」的配对记录，下次使用需重新配对。",
+             d->name[0] ? d->name : d->mac);
+    g_confirm_modal = shelf_ui_confirm_dialog(g_root, "取消配对？", body, "取消配对", true,
+                                              bt_remove_confirm_cb, confirm_cancel_cb, NULL);
 }
 
 static uint32_t bt_calc_sig(const shelf_bt_state_t * st)
@@ -1718,16 +2140,25 @@ static void bt_update_art(const char * path)
     if (g_bt_art_ph) lv_obj_add_flag(g_bt_art_ph, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void bt_layout_now_card(bool show)
+static void bt_layout_now_card(bool show_now, bool dac_connected)
 {
     int base_y = 240;
     if (g_bt_now_card) {
-        if (show) lv_obj_remove_flag(g_bt_now_card, LV_OBJ_FLAG_HIDDEN);
+        if (show_now) lv_obj_remove_flag(g_bt_now_card, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(g_bt_now_card, LV_OBJ_FLAG_HIDDEN);
     }
-    int scan_y = show ? (base_y + 188) : base_y;
-    if (g_bt_scan_row) lv_obj_set_y(g_bt_scan_row, scan_y);
-    if (g_bt_list) lv_obj_set_y(g_bt_list, scan_y + 56);
+    int scan_y = show_now ? (base_y + 188) : base_y;
+    /* Hide [扫描设备] and empty-state card whenever a BT DAC peer is active/connected (P0-2) */
+    if (g_bt_scan_row) {
+        lv_obj_set_y(g_bt_scan_row, scan_y);
+        if (dac_connected) lv_obj_add_flag(g_bt_scan_row, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_remove_flag(g_bt_scan_row, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_bt_list) {
+        lv_obj_set_y(g_bt_list, scan_y + 56);
+        if (dac_connected) lv_obj_add_flag(g_bt_list, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_remove_flag(g_bt_list, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void bt_refresh_ui(bool force)
@@ -1801,9 +2232,14 @@ static void bt_refresh_ui(bool force)
     }
 
     bool show_now = st.dac_mode;
-    if (show_now != g_bt_now_shown || force) {
+    bool dac_connected = st.dac_mode && (st.dac_receiving || st.connected);
+    if (g_bt_scan_btn) {
+        shelf_ui_set_disabled(g_bt_scan_btn, !st.enabled || st.dac_mode || st.busy);
+    }
+    if (show_now != g_bt_now_shown || dac_connected != g_bt_dac_connected_shown || force) {
         g_bt_now_shown = show_now;
-        bt_layout_now_card(show_now);
+        g_bt_dac_connected_shown = dac_connected;
+        bt_layout_now_card(show_now, dac_connected);
     }
     if (show_now) {
         char text[192];
@@ -1861,8 +2297,8 @@ static void bt_refresh_ui(bool force)
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
         if (d->connected) {
-            lv_obj_set_style_bg_color(row, lv_color_hex(SHELF_COL_SECONDARY_CONTAINER), 0);
-            lv_obj_set_style_bg_opa(row, 130, 0);
+            lv_obj_set_style_bg_color(row, lv_color_hex(SHELF_COL_ROW_SEL_TEAL), 0);
+            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         }
         lv_obj_add_style(row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, bt_dev_clicked_cb, LV_EVENT_SHORT_CLICKED,
@@ -2019,8 +2455,8 @@ static void build_bt_page(void)
 
     /* Scan button + hint row */
     g_bt_scan_row = shelf_ui_box(sc, SHELF_MARGIN_X, 240, SHELF_CONTENT_W, 48);
-    shelf_ui_button(g_bt_scan_row, 0, 0, 146, 44, SHELF_BTN_FILLED, "refresh", "扫描设备",
-                    bt_scan_cb, NULL);
+    g_bt_scan_btn = shelf_ui_button(g_bt_scan_row, 0, 0, 146, 44, SHELF_BTN_FILLED,
+                                    "refresh", "扫描设备", bt_scan_cb, NULL);
 
     g_bt_hint_lbl = shelf_ui_label(g_bt_scan_row, "", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(g_bt_hint_lbl, 158, 13);
@@ -2244,6 +2680,8 @@ static void build_lock_page(void)
 /* =================================================== Display Subpage */
 
 static const int g_bright_presets[4] = {25, 50, 75, 100};
+static const int g_auto_off_presets[5] = {30, 60, 120, 300, 0};
+static const int g_idle_shut_presets[4] = {15, 30, 60, 0};
 
 static void display_update_bright_ui(int pct)
 {
@@ -2275,10 +2713,31 @@ static void display_bright_chip_cb(lv_event_t * e)
     display_update_bright_ui(pct);
 }
 
+static void display_auto_off_chip_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int sec = (int) (intptr_t) lv_event_get_user_data(e);
+    shelf_power_auto_screen_off_set(sec);
+    for (int i = 0; i < 5; i++) {
+        shelf_ui_chip_set_selected(g_auto_off_chips[i], g_auto_off_presets[i] == sec);
+    }
+}
+
+static void display_idle_shut_chip_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int min = (int) (intptr_t) lv_event_get_user_data(e);
+    shelf_power_idle_shutdown_set(min);
+    for (int i = 0; i < 4; i++) {
+        shelf_ui_chip_set_selected(g_idle_shut_chips[i], g_idle_shut_presets[i] == min);
+    }
+}
+
 static void display_screen_off_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
-    shelf_power_screen_set(false);
+    /* Unified auto-lock + screen-off touch-catcher path (P0-1) */
+    shelf_ui_screen_off();
 }
 
 static void display_goto_lock_cb(lv_event_t * e)
@@ -2290,19 +2749,21 @@ static void display_goto_lock_cb(lv_event_t * e)
 
 static void build_display_page(void)
 {
-    build_header("显示", "屏幕背光亮度与熄屏控制");
+    build_header("显示", "屏幕背光亮度、自动熄屏与电源策略");
+
+    lv_obj_t * sc = build_scroll_content();
 
     int pct = shelf_power_brightness_get();
     if (pct < 5) pct = 5;
     if (pct > 100) pct = 100;
 
     /* Brightness Card */
-    lv_obj_t * bcard = shelf_ui_card_group(g_root, 128, 190);
+    lv_obj_t * bcard = shelf_ui_card_group(sc, 6, 190);
     make_cat_badge(bcard, 16, 16, "brightness_6", SHELF_COL_CAT_SYSTEM_BG, SHELF_COL_CAT_SYSTEM_FG);
 
     lv_obj_t * bl = shelf_ui_label(bcard, "屏幕亮度", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_obj_set_pos(bl, 64, 14);
-    lv_obj_t * bs = shelf_ui_label(bcard, "调节 IPS 面板 PWM 背光亮度",
+    lv_obj_t * bs = shelf_ui_label(bcard, "调节屏幕背光亮度",
                                    SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_pos(bs, 64, 38);
 
@@ -2325,23 +2786,62 @@ static void build_display_page(void)
                                           (void *) (intptr_t) g_bright_presets[i]);
     }
 
+    /* Auto Screen-Off Card (P1-1) */
+    int auto_off = shelf_power_auto_screen_off_get();
+    lv_obj_t * acard = shelf_ui_card_group(sc, 210, 124);
+    lv_obj_t * al = shelf_ui_label(acard, "自动熄屏", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(al, 18, 14);
+    lv_obj_t * as = shelf_ui_label(acard, "无操作后自动关闭屏幕背光",
+                                   SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(as, 18, 40);
+
+    static const char * const auto_off_lbls[5] = {"30秒", "1分", "2分", "5分", "永不"};
+    for (int i = 0; i < 5; i++) {
+        g_auto_off_chips[i] = shelf_ui_chip(acard, 14 + i * 83, 66, 79, 44,
+                                            auto_off_lbls[i], auto_off == g_auto_off_presets[i],
+                                            display_auto_off_chip_cb,
+                                            (void *) (intptr_t) g_auto_off_presets[i]);
+    }
+
+    /* Idle Auto-Shutdown Card (P1-1) */
+    int idle_shut = shelf_power_idle_shutdown_get();
+    lv_obj_t * icard = shelf_ui_card_group(sc, 348, 124);
+    lv_obj_t * il = shelf_ui_label(icard, "闲置自动关机", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(il, 18, 14);
+    lv_obj_t * is = shelf_ui_label(icard, "熄屏且未播放、未充电时自动关机省电",
+                                   SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(is, 18, 40);
+
+    static const char * const idle_shut_lbls[4] = {"15分", "30分", "60分", "关闭"};
+    for (int i = 0; i < 4; i++) {
+        g_idle_shut_chips[i] = shelf_ui_chip(icard, 18 + i * 103, 66, 95, 44,
+                                             idle_shut_lbls[i], idle_shut == g_idle_shut_presets[i],
+                                             display_idle_shut_chip_cb,
+                                             (void *) (intptr_t) g_idle_shut_presets[i]);
+    }
+
     /* Screen Behavior Card */
-    lv_obj_t * scard = shelf_ui_card_group(g_root, 336, 136);
+    lv_obj_t * scard = shelf_ui_card_group(sc, 486, 136);
     shelf_ui_list_row(scard, 0, 68, false, "power_settings_new",
                       SHELF_COL_CAT_SYSTEM_BG, SHELF_COL_CAT_SYSTEM_FG,
-                      "立即熄屏", "关闭背光以节省电量，按任意键唤醒",
+                      "立即熄屏", "关闭背光以节省电量，按电源键唤醒",
                       NULL, true, display_screen_off_cb, NULL);
 
     shelf_ui_list_row(scard, 68, 68, true, "lock",
                       SHELF_COL_CAT_SYSTEM_BG, SHELF_COL_CAT_SYSTEM_FG,
                       "锁屏与息屏行为", shelf_lockscreen_enabled_get() ? "熄屏时自动锁定" : "仅熄屏不锁定",
                       NULL, true, display_goto_lock_cb, NULL);
+
+    shelf_ui_box(sc, 0, 634, 1, 24);
 }
 
 /* =================================================== About Device Subpage */
 
 static void read_mem_summary(char * buf, size_t len)
 {
+#ifdef HOST_PREVIEW
+    snprintf(buf, len, "64 MB RAM（预览环境）");
+#else
     FILE * f = fopen("/proc/meminfo", "r");
     if (!f) {
         snprintf(buf, len, "64 MB RAM");
@@ -2362,14 +2862,52 @@ static void read_mem_summary(char * buf, size_t len)
     } else {
         snprintf(buf, len, "64 MB RAM");
     }
+#endif
+}
+
+static void read_storage_summary(char * buf, size_t len)
+{
+#ifdef HOST_PREVIEW
+    snprintf(buf, len, "存储卡就绪（预览环境）");
+#else
+    struct statvfs st;
+    if (statvfs(shelf_root(), &st) == 0 && st.f_blocks > 0) {
+        double total_gb = (double) st.f_blocks * (double) st.f_frsize / (1024.0 * 1024.0 * 1024.0);
+        double avail_gb = (double) st.f_bavail * (double) st.f_frsize / (1024.0 * 1024.0 * 1024.0);
+        if (total_gb >= 1.0)
+            snprintf(buf, len, "可用 %.1f / %.1f GB", avail_gb, total_gb);
+        else
+            snprintf(buf, len, "可用 %.0f / %.0f MB", avail_gb * 1024.0, total_gb * 1024.0);
+    } else {
+        snprintf(buf, len, "存储卡就绪");
+    }
+#endif
+}
+
+static void about_tech_toggle_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    g_about_tech_open = !g_about_tech_open;
+    if (g_about_tech_body) {
+        if (g_about_tech_open) lv_obj_remove_flag(g_about_tech_body, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_about_tech_body, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_about_tech_card) {
+        lv_obj_set_height(g_about_tech_card, g_about_tech_open ? (58 + 4 * 50) : 58);
+    }
+    if (g_about_tech_state_lbl) {
+        lv_label_set_text(g_about_tech_state_lbl, g_about_tech_open ? "收起" : "展开");
+    }
 }
 
 static void build_about_page(void)
 {
-    build_header("关于本机", "Shelf OS 系统与硬件规格");
+    build_header("关于本机", "设备与系统信息");
 
-    /* Editorial Brand Hero Card */
-    lv_obj_t * hero = shelf_ui_card_group(g_root, 128, 122);
+    lv_obj_t * sc = build_scroll_content();
+
+    /* Consumer Brand Hero Card (P0-2) */
+    lv_obj_t * hero = shelf_ui_card_group(sc, 6, 122);
     lv_obj_t * logo = shelf_ui_box(hero, 20, 25, 72, 72);
     lv_obj_set_style_bg_color(logo, lv_color_hex(SHELF_COL_PRIMARY), 0);
     lv_obj_set_style_bg_opa(logo, LV_OPA_COVER, 0);
@@ -2377,22 +2915,28 @@ static void build_about_page(void)
     lv_obj_clear_flag(logo, LV_OBJ_FLAG_CLICKABLE);
     shelf_ui_icon(logo, "headphones", 18, 18, 36, SHELF_COL_ON_PRIMARY);
 
-    lv_obj_t * name = shelf_ui_label(hero, "Shelf OS", SHELF_FONT_TITLE_MD, SHELF_COL_ON_SURFACE);
+    lv_obj_t * name = shelf_ui_label(hero, "HiBy R1 · Shelf OS", SHELF_FONT_TITLE_MD,
+                                     SHELF_COL_ON_SURFACE);
     lv_obj_set_pos(name, 110, 24);
+    lv_obj_set_width(name, 314);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
 
-    lv_obj_t * sub = shelf_ui_label(hero, "HiBy R1 Portable Hi-Fi Player",
+    lv_obj_t * sub = shelf_ui_label(hero, "便携无损音乐播放器系统",
                                     SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_VARIANT);
     lv_obj_set_pos(sub, 110, 56);
 
-    lv_obj_t * ver = shelf_ui_badge(hero, "v2.0 · Tactile Acoustic",
+    lv_obj_t * ver = shelf_ui_badge(hero, "v2.0",
                                     SHELF_COL_PRIMARY_CONTAINER, SHELF_COL_ON_PRIMARY_CONTAINER);
     lv_obj_set_pos(ver, 110, 82);
 
-    /* Spec Key-Value Card */
+    /* Consumer Device & System Info Card */
     char mem_str[48];
     read_mem_summary(mem_str, sizeof(mem_str));
 
-    char bat_str[32];
+    char storage_str[48];
+    read_storage_summary(storage_str, sizeof(storage_str));
+
+    char bat_str[40];
     shelf_battery_state_t bst;
     memset(&bst, 0, sizeof(bst));
     shelf_battery_poll(&bst, NULL);
@@ -2400,20 +2944,19 @@ static void build_about_page(void)
         snprintf(bat_str, sizeof(bat_str), "%d%%%s", bst.percent,
                  bst.charging ? " · 充电中" : "");
     } else {
-        snprintf(bat_str, sizeof(bat_str), "主机预览模式");
+        snprintf(bat_str, sizeof(bat_str), "已连接电源");
     }
 
     const struct { const char * k; const char * v; } specs[] = {
-        {"设备平台", "HiBy R1 · MIPS32r2"},
-        {"显示面板", "480 × 800 IPS · RGB565"},
+        {"设备型号", "HiBy R1"},
+        {"系统版本", "Shelf OS v2.0"},
+        {"存储空间", storage_str},
         {"运行内存", mem_str},
-        {"图形框架", "LVGL 9.5 · Software"},
-        {"音频引擎", "shelf-audiod · 10-Band DSP"},
         {"电池状态", bat_str},
     };
     const int n = (int) (sizeof(specs) / sizeof(specs[0]));
     const int row_h = 56;
-    lv_obj_t * card = shelf_ui_card_group(g_root, 266, n * row_h);
+    lv_obj_t * card = shelf_ui_card_group(sc, 144, n * row_h);
 
     for (int i = 0; i < n; i++) {
         lv_obj_t * row = shelf_ui_box(card, 0, i * row_h, SHELF_CONTENT_W, row_h);
@@ -2421,16 +2964,79 @@ static void build_about_page(void)
         lv_obj_set_pos(kl, 20, (row_h - 18) / 2);
 
         lv_obj_t * vl = shelf_ui_label(row, specs[i].v, SHELF_FONT_BODY, SHELF_COL_ON_SURFACE);
-        lv_obj_set_pos(vl, 150, (row_h - 18) / 2);
-        lv_obj_set_width(vl, SHELF_CONTENT_W - 170);
+        lv_obj_set_pos(vl, 140, (row_h - 18) / 2);
+        lv_obj_set_width(vl, SHELF_CONTENT_W - 160);
         lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
 
         if (i < n - 1) shelf_ui_divider(row, 20, row_h - 1, SHELF_CONTENT_W - 40, false);
     }
+
+    /* Collapsible "技术详情" Card (collapsed by default) */
+    g_about_tech_open = false;
+    int tech_y = 144 + n * row_h + 16;
+    g_about_tech_card = shelf_ui_card_group(sc, tech_y, 58);
+
+    lv_obj_t * hdr = shelf_ui_box(g_about_tech_card, 0, 0, SHELF_CONTENT_W, 58);
+    lv_obj_add_flag(hdr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_style(hdr, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(hdr, about_tech_toggle_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t * th = shelf_ui_label(hdr, "技术详情", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
+    lv_obj_set_pos(th, 20, (58 - 22) / 2);
+
+    g_about_tech_state_lbl = shelf_ui_label(hdr, "展开", SHELF_FONT_BODY,
+                                            SHELF_COL_ON_SURFACE_MUTED);
+    lv_obj_set_pos(g_about_tech_state_lbl, SHELF_CONTENT_W - 86, (58 - 18) / 2);
+    lv_obj_set_width(g_about_tech_state_lbl, 66);
+    lv_obj_set_style_text_align(g_about_tech_state_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+
+    static const struct { const char * k; const char * v; } tech_specs[] = {
+        {"硬件平台", "HiBy R1 · MIPS32r2"},
+        {"显示面板", "480 × 800 · RGB565"},
+        {"图形框架", "LVGL 9.5 · Software"},
+        {"音频管线", "shelf-audiod · 10-Band DSP"},
+    };
+    const int tn = (int) (sizeof(tech_specs) / sizeof(tech_specs[0]));
+    g_about_tech_body = shelf_ui_box(g_about_tech_card, 0, 58, SHELF_CONTENT_W, tn * 50);
+    lv_obj_add_flag(g_about_tech_body, LV_OBJ_FLAG_HIDDEN);
+
+    for (int i = 0; i < tn; i++) {
+        shelf_ui_divider(g_about_tech_body, 20, i * 50, SHELF_CONTENT_W - 40, false);
+        lv_obj_t * tr = shelf_ui_box(g_about_tech_body, 0, i * 50, SHELF_CONTENT_W, 50);
+        lv_obj_t * kl = shelf_ui_label(tr, tech_specs[i].k, SHELF_FONT_CAPTION,
+                                       SHELF_COL_ON_SURFACE_MUTED);
+        lv_obj_set_pos(kl, 20, (50 - 15) / 2);
+
+        lv_obj_t * vl = shelf_ui_label(tr, tech_specs[i].v, SHELF_FONT_CAPTION,
+                                       SHELF_COL_ON_SURFACE_VARIANT);
+        lv_obj_set_pos(vl, 130, (50 - 15) / 2);
+        lv_obj_set_width(vl, SHELF_CONTENT_W - 150);
+        lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
+    }
+
+    shelf_ui_box(sc, 0, tech_y + 276, 1, 24);
 }
 
 /* =================================================== App Lifecycle */
+
+static bool settings_back_handler(void)
+{
+    if (g_confirm_modal) {
+        confirm_close_modal();
+        return true;
+    }
+    if (g_wifi_modal) {
+        wifi_close_modal();
+        return true;
+    }
+    if (g_page == PAGE_ROOT) return false;
+    int target = is_group_page(g_page) ? PAGE_ROOT : g_back_page;
+    request_page(target);
+    return true;
+}
 
 static void app_settings_create(lv_obj_t * parent, const shelf_app_t * app)
 {
@@ -2441,17 +3047,27 @@ static void app_settings_create(lv_obj_t * parent, const shelf_app_t * app)
     clear_widget_ptrs();
     g_last_refresh = lv_tick_get();
 
+    if (g_requested_subpage[0]) {
+        g_page = resolve_subpage_id(g_requested_subpage);
+        g_requested_subpage[0] = '\0';
+        g_back_page = PAGE_ROOT;
+    }
+
+    shelf_ui_register_back_handler(settings_back_handler);
     shelf_ui_apply_page(parent, false);
     g_root = shelf_ui_box(parent, 0, 0, SHELF_W, SHELF_H);
-    build_root_page();
+    build_current_page();
 }
 
 static void app_settings_destroy(void)
 {
+    shelf_ui_register_back_handler(NULL);
     if (g_pending_page >= 0) {
         lv_async_call_cancel(switch_page_async, NULL);
         g_pending_page = -1;
     }
+    confirm_close_modal();
+    settings_toast_hide();
     if (g_root) lv_anim_delete(g_root, NULL);
     bt_free_art_pixels();
     g_bt_art_shown[0] = '\0';
@@ -2464,6 +3080,12 @@ static void app_settings_destroy(void)
 
 static void app_settings_tick(void)
 {
+    if (g_toast_pill && g_toast_hide_at != 0) {
+        uint32_t now = lv_tick_get();
+        if ((int32_t) (now - g_toast_hide_at) >= 0) {
+            settings_toast_hide();
+        }
+    }
     if (g_page == PAGE_WIFI) {
         wifi_refresh_ui(false);
         return;
@@ -2480,7 +3102,6 @@ static void app_settings_tick(void)
     uint32_t now = lv_tick_get();
     if (now - g_last_refresh < 500) return;
     g_last_refresh = now;
-    g_last_audio_sel = -2;
     audio_output_refresh();
 }
 

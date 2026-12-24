@@ -1,4 +1,5 @@
 #include "shelf.h"
+#include "shelf_app_api.h"
 
 #include "cjson/cJSON.h"
 
@@ -156,6 +157,9 @@ int shelf_apps_scan(void)
         return 0;
     }
 
+    const char * demo_env = getenv("SHELF_SHOW_DEMO_APPS");
+    bool show_demo = demo_env && demo_env[0] && strcmp(demo_env, "0") != 0;
+
     struct dirent * ent;
     while ((ent = readdir(dir)) != NULL && g_app_count < SHELF_MAX_APPS) {
         if (!id_valid(ent->d_name)) continue;
@@ -168,6 +172,10 @@ int shelf_apps_scan(void)
         shelf_app_t app;
         if (!load_app(apps_dir, ent->d_name, &app, &has_icon)) {
             shelf_log("skipping %s (bad app.json)", ent->d_name);
+            continue;
+        }
+        if (!show_demo && app.type == SHELF_APP_TYPE_BUILTIN &&
+            !shelf_app_ops_find(app.id)) {
             continue;
         }
         if (!has_icon) shelf_log("%s has no usable icon; using a letter tile", app.id);

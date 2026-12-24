@@ -14,7 +14,9 @@ static shelf_eq_config_t g_cfg;
 static shelf_switch_t g_eq_switch;
 static lv_obj_t * g_toggle_sub;
 static lv_obj_t * g_preset_label;
+static lv_obj_t * g_preset_sheet;
 static lv_obj_t * g_sliders[EQ_BANDS];
+static lv_obj_t * g_value_pills[EQ_BANDS];
 static lv_obj_t * g_value_labels[EQ_BANDS];
 static bool g_syncing;
 static const int g_arrow_prev = -1;
@@ -46,10 +48,15 @@ static void update_value_label(int band)
     else snprintf(text, sizeof(text), "%d", db);
     lv_label_set_text(g_value_labels[band], text);
 
-    uint32_t col = SHELF_COL_ON_SURFACE_MUTED;
-    if (g_cfg.enabled && db != 0) col = SHELF_COL_PRIMARY;
-    else if (db != 0) col = SHELF_COL_ON_SURFACE_VARIANT;
+    bool lit = g_cfg.enabled && db != 0;
+    uint32_t col = lit ? SHELF_COL_PRIMARY :
+                   (db != 0 ? SHELF_COL_ON_SURFACE_VARIANT : SHELF_COL_ON_SURFACE_MUTED);
     lv_obj_set_style_text_color(g_value_labels[band], lv_color_hex(col), 0);
+    if (g_value_pills[band]) {
+        lv_obj_set_style_bg_color(g_value_pills[band],
+                                  lv_color_hex(lit ? SHELF_COL_PRIMARY_CONTAINER
+                                                   : SHELF_COL_SURFACE_LOW), 0);
+    }
 }
 
 static void update_preset_label(void)
@@ -73,7 +80,9 @@ static void update_toggle_ui(bool animate)
     for (int i = 0; i < EQ_BANDS; i++) {
         if (g_sliders[i]) {
             lv_obj_set_style_bg_color(g_sliders[i], lv_color_hex(accent), LV_PART_INDICATOR);
-            lv_obj_set_style_border_color(g_sliders[i], lv_color_hex(accent), LV_PART_KNOB);
+            lv_obj_set_style_bg_color(g_sliders[i], lv_color_hex(accent), LV_PART_KNOB);
+            lv_obj_set_style_border_color(g_sliders[i], lv_color_hex(SHELF_COL_SURFACE_CARD),
+                                          LV_PART_KNOB);
         }
         update_value_label(i);
     }
@@ -107,6 +116,76 @@ static void toggle_cb(lv_event_t * e)
     update_toggle_ui(true);
 }
 
+static void preset_sheet_close(void)
+{
+    if (g_preset_sheet) {
+        lv_obj_delete(g_preset_sheet);
+        g_preset_sheet = NULL;
+    }
+}
+
+static void preset_sheet_close_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    preset_sheet_close();
+}
+
+static void preset_pick_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int idx = (int) (intptr_t) lv_event_get_user_data(e);
+    if (idx < 0 || idx >= shelf_eq_preset_count()) return;
+    shelf_eq_set_preset(&g_cfg, idx);
+    shelf_audioc_command("eq preset %d", idx);
+    apply_config_to_widgets();
+    preset_sheet_close();
+}
+
+static void preset_sheet_open_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    preset_sheet_close();
+
+    int count = shelf_eq_preset_count();
+    const int row_h = 52;
+    int sheet_h = 96 + count * row_h + 16;
+    if (sheet_h > SHELF_H - 64) sheet_h = SHELF_H - 64;
+
+    lv_obj_t * card = NULL;
+    g_preset_sheet = shelf_ui_bottom_sheet(lv_layer_top(), sheet_h, false,
+                                           "音效预设", "点选立即应用全局十段均衡",
+                                           preset_sheet_close_cb, &card);
+    if (!card) return;
+
+    lv_obj_t * list_card = shelf_ui_card_create(card, SHELF_MARGIN_X, 92,
+                                                SHELF_CONTENT_W, count * row_h);
+    for (int i = 0; i < count; i++) {
+        bool sel = (g_cfg.preset == i);
+        lv_obj_t * row = shelf_ui_box(list_card, 0, i * row_h, SHELF_CONTENT_W, row_h);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        if (sel) {
+            lv_obj_set_style_bg_color(row, lv_color_hex(SHELF_COL_ROW_SEL_WARM), 0);
+            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        }
+        lv_obj_add_style(row, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(row, preset_pick_cb, LV_EVENT_SHORT_CLICKED,
+                            (void *) (intptr_t) i);
+
+        lv_obj_t * name = shelf_ui_label(row, shelf_eq_preset_name(i), SHELF_FONT_BODY_LG,
+                                         sel ? SHELF_COL_PRIMARY : SHELF_COL_ON_SURFACE);
+        lv_obj_set_pos(name, 20, (row_h - 22) / 2);
+
+        if (sel) {
+            shelf_ui_icon(row, "check_circle_fill", SHELF_CONTENT_W - 40, (row_h - 22) / 2,
+                          22, SHELF_COL_PRIMARY);
+        }
+        if (i < count - 1) {
+            shelf_ui_divider(row, 20, row_h - 1, SHELF_CONTENT_W - 40, false);
+        }
+    }
+}
+
 static void preset_arrow_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
@@ -121,12 +200,34 @@ static void preset_arrow_cb(lv_event_t * e)
     apply_config_to_widgets();
 }
 
+static void band_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int band = (int) (intptr_t) lv_event_get_user_data(e);
+    if (band < 0 || band >= EQ_BANDS || !g_sliders[band]) return;
+    if (g_cfg.gain_db[band] == 0) return;
+    g_cfg.gain_db[band] = 0;
+    g_cfg.preset = -1;
+    g_syncing = true;
+    lv_slider_set_value(g_sliders[band], 0, LV_ANIM_OFF);
+    g_syncing = false;
+    update_value_label(band);
+    update_preset_label();
+    shelf_audioc_command("eq band %d 0", band);
+}
+
 static void band_cb(lv_event_t * e)
 {
     if (g_syncing) return;
     int band = (int) (intptr_t) lv_event_get_user_data(e);
     if (band < 0 || band >= EQ_BANDS || !g_sliders[band]) return;
-    int value = (int) lv_slider_get_value(g_sliders[band]);
+    int raw = (int) lv_slider_get_value(g_sliders[band]);
+    int value = (int) shelf_ui_slider_snap_zero(raw, 1);
+    if (value != raw) {
+        g_syncing = true;
+        lv_slider_set_value(g_sliders[band], value, LV_ANIM_OFF);
+        g_syncing = false;
+    }
     g_cfg.gain_db[band] = value;
     g_cfg.preset = -1;
     if (!g_cfg.enabled) {
@@ -211,11 +312,21 @@ static void build_console_card(lv_obj_t * parent)
     for (int i = 0; i < EQ_BANDS; i++) {
         int cx = 30 + i * 40;
 
-        /* Live dB readout above each fader */
-        lv_obj_t * val = shelf_ui_label(card, "0", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-        lv_obj_set_pos(val, cx, 14);
-        lv_obj_set_width(val, 40);
-        lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_CENTER, 0);
+        /* Tappable dB readout pill above each fader (tap resets band to 0 dB) */
+        lv_obj_t * pill = shelf_ui_box(card, cx + 2, 10, 36, 24);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(SHELF_COL_SURFACE_LOW), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(pill, 12, 0);
+        lv_obj_add_style(pill, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+        lv_obj_add_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_set_ext_click_area(pill, 4);
+        lv_obj_add_event_cb(pill, band_reset_cb, LV_EVENT_SHORT_CLICKED,
+                            (void *) (intptr_t) i);
+        g_value_pills[i] = pill;
+
+        lv_obj_t * val = shelf_ui_label(pill, "0", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
+        lv_obj_center(val);
         g_value_labels[i] = val;
 
         /* Studio bipolar vertical fader */
@@ -278,16 +389,24 @@ static void build_panel(lv_obj_t * parent)
                     SHELF_BTN_ICON_TONAL, "chevron_right", NULL,
                     preset_arrow_cb, (void *) &g_arrow_next);
 
-    lv_obj_t * plabel = shelf_ui_label(preset, "音效预设", SHELF_FONT_CAPTION,
+    /* Tappable center preset picker (opens Porcelain bottom sheet with all 8 presets) */
+    lv_obj_t * pick = shelf_ui_box(preset, 62, 4, SHELF_CONTENT_W - 124, 50);
+    lv_obj_set_style_radius(pick, 14, 0);
+    lv_obj_add_style(pick, &g_shelf_styles.pressed_light, LV_STATE_PRESSED);
+    lv_obj_add_flag(pick, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(pick, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(pick, preset_sheet_open_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t * plabel = shelf_ui_label(pick, "音效预设 · 点选列表", SHELF_FONT_CAPTION,
                                        SHELF_COL_ON_SURFACE_MUTED);
-    lv_obj_set_pos(plabel, 64, 7);
-    lv_obj_set_width(plabel, SHELF_CONTENT_W - 128);
+    lv_obj_set_pos(plabel, 0, 3);
+    lv_obj_set_width(plabel, SHELF_CONTENT_W - 124);
     lv_obj_set_style_text_align(plabel, LV_TEXT_ALIGN_CENTER, 0);
 
-    g_preset_label = shelf_ui_label(preset, shelf_eq_preset_name(g_cfg.preset),
+    g_preset_label = shelf_ui_label(pick, shelf_eq_preset_name(g_cfg.preset),
                                     SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
-    lv_obj_set_pos(g_preset_label, 64, 25);
-    lv_obj_set_width(g_preset_label, SHELF_CONTENT_W - 128);
+    lv_obj_set_pos(g_preset_label, 0, 21);
+    lv_obj_set_width(g_preset_label, SHELF_CONTENT_W - 124);
     lv_obj_set_style_text_align(g_preset_label, LV_TEXT_ALIGN_CENTER, 0);
 
     /* 3. 10-Band Vertical Studio Fader Console */
@@ -311,10 +430,12 @@ void shelf_eq_ui_build_panel(lv_obj_t * parent)
 
 void shelf_eq_ui_reset(void)
 {
+    preset_sheet_close();
     memset(&g_eq_switch, 0, sizeof(g_eq_switch));
     g_toggle_sub = NULL;
     g_preset_label = NULL;
     g_syncing = false;
     memset(g_sliders, 0, sizeof(g_sliders));
+    memset(g_value_pills, 0, sizeof(g_value_pills));
     memset(g_value_labels, 0, sizeof(g_value_labels));
 }

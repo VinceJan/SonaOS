@@ -13,6 +13,8 @@
 #define BACKLIGHT_DIR "/sys/class/backlight"
 #define FB_BLANK_PATH "/sys/class/graphics/fb0/blank"
 #define POWER_MIN_PERCENT 5
+#define POWER_DEFAULT_SCREEN_OFF_SEC 60
+#define POWER_DEFAULT_IDLE_SHUTDOWN_MIN 30
 
 static char g_bl_path[320];
 static int g_bl_max;
@@ -21,6 +23,11 @@ static int g_brightness = 62;
 static bool g_screen_on = true;
 static bool g_brightness_dirty;
 static uint64_t g_dirty_since;
+static shelf_power_config_t g_power_cfg = {
+    POWER_DEFAULT_SCREEN_OFF_SEC,
+    POWER_DEFAULT_IDLE_SHUTDOWN_MIN
+};
+static uint64_t g_last_activity_ms;
 
 static uint64_t now_ms(void)
 {
@@ -130,12 +137,114 @@ static void save_brightness_cfg(void)
     g_brightness_dirty = false;
 }
 
+static int sanitize_screen_off_sec(int sec)
+{
+    if (sec <= 0) return 0;
+    if (sec < 10) return 10;
+    if (sec > 3600) return 3600;
+    return sec;
+}
+
+static int sanitize_idle_shutdown_min(int min)
+{
+    if (min <= 0) return 0;
+    if (min > 1440) return 1440;
+    return min;
+}
+
+void shelf_power_load_config(void)
+{
+    g_power_cfg.auto_screen_off_sec = POWER_DEFAULT_SCREEN_OFF_SEC;
+    g_power_cfg.idle_shutdown_min = POWER_DEFAULT_IDLE_SHUTDOWN_MIN;
+    char path[512];
+    shelf_path(path, sizeof(path), "/power.cfg");
+    FILE * f = fopen(path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char * nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char * eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        if (strcmp(line, "auto_screen_off_sec") == 0) {
+            g_power_cfg.auto_screen_off_sec = sanitize_screen_off_sec(atoi(eq + 1));
+        } else if (strcmp(line, "idle_shutdown_min") == 0) {
+            g_power_cfg.idle_shutdown_min = sanitize_idle_shutdown_min(atoi(eq + 1));
+        }
+    }
+    fclose(f);
+}
+
+bool shelf_power_save_config(void)
+{
+    char path[512], tmp[540];
+    shelf_path(path, sizeof(path), "/power.cfg");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE * f = fopen(tmp, "w");
+    if (!f) return false;
+    fprintf(f, "# shelf power\n");
+    fprintf(f, "auto_screen_off_sec=%d\n", g_power_cfg.auto_screen_off_sec);
+    fprintf(f, "idle_shutdown_min=%d\n", g_power_cfg.idle_shutdown_min);
+    fflush(f);
+    int fd = fileno(f);
+    if (fd >= 0) fsync(fd);
+    fclose(f);
+    return rename(tmp, path) == 0;
+}
+
+const shelf_power_config_t * shelf_power_config(void)
+{
+    return &g_power_cfg;
+}
+
+int shelf_power_auto_screen_off_get(void)
+{
+    return g_power_cfg.auto_screen_off_sec;
+}
+
+void shelf_power_auto_screen_off_set(int sec)
+{
+    int v = sanitize_screen_off_sec(sec);
+    if (g_power_cfg.auto_screen_off_sec == v) return;
+    g_power_cfg.auto_screen_off_sec = v;
+    shelf_power_save_config();
+}
+
+int shelf_power_idle_shutdown_get(void)
+{
+    return g_power_cfg.idle_shutdown_min;
+}
+
+void shelf_power_idle_shutdown_set(int min)
+{
+    int v = sanitize_idle_shutdown_min(min);
+    if (g_power_cfg.idle_shutdown_min == v) return;
+    g_power_cfg.idle_shutdown_min = v;
+    shelf_power_save_config();
+}
+
+void shelf_power_note_activity(void)
+{
+    g_last_activity_ms = now_ms();
+}
+
+uint32_t shelf_power_idle_sec(void)
+{
+    uint64_t now = now_ms();
+    if (g_last_activity_ms == 0 || now <= g_last_activity_ms) return 0;
+    return (uint32_t) ((now - g_last_activity_ms) / 1000ull);
+}
+
 void shelf_power_init(void)
 {
     probe_backlight();
     load_brightness_cfg();
+    shelf_power_load_config();
     g_screen_on = true;
     g_brightness_dirty = false;
+    g_last_activity_ms = now_ms();
     if (g_have_backlight && g_screen_on)
         write_backlight_raw(percent_to_raw(g_brightness));
     write_fb_blank(false);
@@ -177,6 +286,7 @@ void shelf_power_screen_set(bool on)
     if (on == g_screen_on) return;
     g_screen_on = on;
     if (on) {
+        g_last_activity_ms = now_ms();
         write_fb_blank(false);
         write_backlight_raw(percent_to_raw(g_brightness));
     } else {

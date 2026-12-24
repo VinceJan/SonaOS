@@ -43,7 +43,9 @@ static const calc_key_def_t k_keys[ACT_COUNT] = {
     { ACT_4,       KEY_DIGIT, "4",   NULL        },
     { ACT_5,       KEY_DIGIT, "5",   NULL        },
     { ACT_6,       KEY_DIGIT, "6",   NULL        },
-    { ACT_SUB,     KEY_OP,    "-",   NULL        },
+    /* assets/fonts/ui.ttf omits U+2212; U+FF0D matches +/x/div bar width (986 vs 957 upm)
+     * and math-axis height (644 vs 601 upm) while keeping engine token '-' unchanged. */
+    { ACT_SUB,     KEY_OP,    "\xEF\xBC\x8D", NULL },
 
     { ACT_1,       KEY_DIGIT, "1",   NULL        },
     { ACT_2,       KEY_DIGIT, "2",   NULL        },

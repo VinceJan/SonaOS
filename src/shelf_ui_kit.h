@@ -107,17 +107,19 @@ lv_obj_t * shelf_ui_chip(lv_obj_t * parent, int x, int y, int w, int h,
                          const char * text, bool selected,
                          lv_event_cb_t cb, void * user_data);
 void       shelf_ui_chip_set_selected(lv_obj_t * chip, bool selected);
+void       shelf_ui_set_disabled(lv_obj_t * obj, bool disabled);
 
 typedef enum {
     SHELF_SLIDER_PRECISION = 0,     /* 8px track + 24px white thumb w/ 3px accent ring */
     SHELF_SLIDER_BIPOLAR,           /* LV_SLIDER_MODE_SYMMETRICAL from 0 center */
     SHELF_SLIDER_PILL,              /* 52px thick tactile capsule (Control Center) */
-    SHELF_SLIDER_VERTICAL_EQ,       /* 6px studio vertical track + bipolar fill + 22x12 fader cap */
+    SHELF_SLIDER_VERTICAL_EQ,       /* 6px studio vertical track + bipolar fill + 24x12 solid cap */
 } shelf_slider_kind_t;
 
 lv_obj_t * shelf_ui_slider(lv_obj_t * parent, int x, int y, int w, int h,
                            shelf_slider_kind_t kind, int min, int max, int value,
                            uint32_t accent, lv_event_cb_t on_change, void * user_data);
+int32_t    shelf_ui_slider_snap_zero(int32_t v, int32_t threshold);
 
 lv_obj_t * shelf_ui_search_bar(lv_obj_t * parent, int y, const char * placeholder,
                                int max_len, lv_event_cb_t on_change);

@@ -16,6 +16,10 @@
 #define NOTE_LIST_Y       200
 #define NOTE_CARD_H       96
 #define NOTE_CARD_GAP     10
+#define NOTE_SHEET_Y      104
+#define NOTE_SHEET_H_FULL (SHELF_HOME_SAFE_Y - 112)
+
+extern void shelf_ui_register_back_handler(bool (*fn)(void));
 
 static lv_obj_t * g_parent;
 static lv_obj_t * g_page_list;
@@ -25,6 +29,8 @@ static lv_obj_t * g_search;
 static lv_obj_t * g_list;
 static lv_obj_t * g_empty;
 static lv_obj_t * g_empty_search;
+static lv_obj_t * g_sheet;
+static lv_obj_t * g_save_btn;
 static lv_obj_t * g_title;
 static lv_obj_t * g_body;
 static lv_obj_t * g_status;
@@ -52,13 +58,112 @@ static int utf8_chars(const char * s)
     return n;
 }
 
+static void update_save_btn(void)
+{
+    if (!g_save_btn) return;
+    lv_obj_remove_style(g_save_btn, &g_shelf_styles.btn_filled, 0);
+    lv_obj_remove_style(g_save_btn, &g_shelf_styles.btn_secondary, 0);
+    lv_obj_remove_style(g_save_btn, &g_shelf_styles.pressed_primary, LV_STATE_PRESSED);
+    lv_obj_remove_style(g_save_btn, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+    if (g_dirty) {
+        lv_obj_add_style(g_save_btn, &g_shelf_styles.btn_filled, 0);
+        lv_obj_add_style(g_save_btn, &g_shelf_styles.pressed_primary, LV_STATE_PRESSED);
+    } else {
+        lv_obj_add_style(g_save_btn, &g_shelf_styles.btn_secondary, 0);
+        lv_obj_add_style(g_save_btn, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+    }
+    uint32_t fg = g_dirty ? SHELF_COL_ON_PRIMARY : SHELF_COL_ON_SURFACE_MUTED;
+    uint32_t n = lv_obj_get_child_count(g_save_btn);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t * ch = lv_obj_get_child(g_save_btn, (int32_t) i);
+        if (lv_obj_check_type(ch, &lv_label_class)) {
+            lv_obj_set_style_text_color(ch, lv_color_hex(fg), 0);
+        } else if (lv_obj_check_type(ch, &lv_image_class)) {
+            lv_obj_set_style_image_recolor(ch, lv_color_hex(fg), 0);
+        }
+    }
+    shelf_ui_set_disabled(g_save_btn, !g_dirty);
+}
+
 static void update_status(const char * state)
 {
-    if (!g_status) return;
-    int chars = g_body ? utf8_chars(lv_textarea_get_text(g_body)) : 0;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%d 字 · %s", chars, state ? state : "");
-    lv_label_set_text(g_status, buf);
+    if (g_status) {
+        int chars = (g_title ? utf8_chars(lv_textarea_get_text(g_title)) : 0) +
+                    (g_body ? utf8_chars(lv_textarea_get_text(g_body)) : 0);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%d 字 · %s", chars, state ? state : "");
+        lv_label_set_text(g_status, buf);
+    }
+    update_save_btn();
+}
+
+static void notes_ime_vis_cb(bool open, int height)
+{
+    if (!g_sheet || !g_body) return;
+    int sheet_h = NOTE_SHEET_H_FULL;
+    if (open && height > 0) {
+        sheet_h = (SHELF_H - height - 10) - NOTE_SHEET_Y;
+        if (sheet_h < 160) sheet_h = 160;
+        if (sheet_h > NOTE_SHEET_H_FULL) sheet_h = NOTE_SHEET_H_FULL;
+    }
+    int body_h = sheet_h - 84;
+    if (body_h < 72) body_h = 72;
+    lv_obj_set_height(g_sheet, sheet_h);
+    lv_obj_set_height(g_body, body_h);
+    if (open && shelf_ime_target() == g_body) {
+        lv_obj_update_layout(g_body);
+        lv_textarea_set_cursor_pos(g_body, (int32_t) lv_textarea_get_cursor_pos(g_body));
+    }
+}
+
+static void format_note_preview(const shelf_note_info_t * n, char * out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!n) return;
+
+    char raw[256];
+    const char * src = n->preview;
+    if (n->file[0] && shelf_notes_load(n->file, NULL, 0, raw, sizeof(raw), NULL)) {
+        src = raw;
+    }
+    if (!src || !src[0]) return;
+
+    /* Normalize newlines to " · " and collapse extra whitespace for clean card previews. */
+    size_t o = 0;
+    bool need_sep = false;
+    bool need_space = false;
+    bool started = false;
+    for (const unsigned char * p = (const unsigned char *) src; *p && o + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\r' || c == '\n') {
+            if (started) need_sep = true;
+            need_space = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            if (started && !need_sep) need_space = true;
+            continue;
+        }
+        if (need_sep) {
+            static const char sep[] = " \xC2\xB7 ";
+            if (o + sizeof(sep) - 1 >= cap) break;
+            memcpy(out + o, sep, sizeof(sep) - 1);
+            o += sizeof(sep) - 1;
+            need_sep = false;
+            need_space = false;
+        } else if (need_space) {
+            if (o + 1 >= cap) break;
+            out[o++] = ' ';
+            need_space = false;
+        }
+        out[o++] = (char) c;
+        started = true;
+    }
+    /* Trim trailing partial UTF-8 continuation bytes if truncated at cap - 1. */
+    while (o > 0 && (out[o - 1] & 0xC0) == 0x80) o--;
+    if (o > 0 && (unsigned char) out[o - 1] >= 0xC0) o--;
+    out[o] = '\0';
 }
 
 static bool save_current(void)
@@ -143,14 +248,6 @@ static void open_delete_dialog(const char * file, bool from_editor)
                                       NULL);
 }
 
-static void delete_btn_cb(lv_event_t * e)
-{
-    lv_event_stop_bubbling(e);
-    const char * file = (const char *) lv_event_get_user_data(e);
-    if (!file || !file[0]) return;
-    open_delete_dialog(file, false);
-}
-
 static void editor_delete_btn_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
@@ -195,6 +292,21 @@ static void back_to_list_cb(lv_event_t * e)
     show_list_page();
 }
 
+static bool notes_back_handler(void)
+{
+    if (g_modal) {
+        close_modal();
+        return true;
+    }
+    if (g_page_edit) {
+        shelf_ime_hide();
+        save_current();
+        show_list_page();
+        return true;
+    }
+    return false;
+}
+
 static void rebuild_list(void)
 {
     if (!g_list) return;
@@ -224,7 +336,7 @@ static void rebuild_list(void)
                                           SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
         lv_obj_set_pos(title, 18, 14);
-        lv_obj_set_size(title, 250, 24);
+        lv_obj_set_size(title, 304, 24);
 
         char tbuf[32] = "";
         time_t t = (time_t) n->updated;
@@ -235,18 +347,16 @@ static void rebuild_list(void)
         lv_obj_t * time_l = shelf_ui_label(card, tbuf, SHELF_FONT_CAPTION,
                                            SHELF_COL_ON_SURFACE_MUTED);
         lv_obj_set_style_text_align(time_l, LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_set_pos(time_l, 272, 17);
+        lv_obj_set_pos(time_l, 326, 17);
         lv_obj_set_size(time_l, 96, 18);
 
-        lv_obj_t * prev = shelf_ui_label(card, n->preview[0] ? n->preview : "空白笔记",
+        char pbuf[220];
+        format_note_preview(n, pbuf, sizeof(pbuf));
+        lv_obj_t * prev = shelf_ui_label(card, pbuf[0] ? pbuf : "空白笔记",
                                          SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_VARIANT);
         lv_label_set_long_mode(prev, LV_LABEL_LONG_DOT);
         lv_obj_set_pos(prev, 18, 44);
-        lv_obj_set_size(prev, 348, 38);
-
-        /* Clearly visible 48x48 warm-stone delete icon button */
-        shelf_ui_button(card, SHELF_CONTENT_W - 60, 24, SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
-                        SHELF_BTN_ICON_TONAL, "delete", NULL, delete_btn_cb, n->file);
+        lv_obj_set_size(prev, SHELF_CONTENT_W - 36, 38);
 
         shown++;
     }
@@ -283,6 +393,7 @@ static void search_changed_cb(lv_event_t * e)
 
 static void show_list_page(void)
 {
+    shelf_ime_set_vis_cb(NULL);
     shelf_ime_hide();
     if (g_page_list) lv_obj_delete(g_page_list);
     if (g_page_edit) lv_obj_delete(g_page_edit);
@@ -293,6 +404,8 @@ static void show_list_page(void)
     g_list = NULL;
     g_empty = NULL;
     g_empty_search = NULL;
+    g_sheet = NULL;
+    g_save_btn = NULL;
     g_title = NULL;
     g_body = NULL;
     g_status = NULL;
@@ -364,6 +477,7 @@ static void style_stationery_textarea(lv_obj_t * ta, lv_font_t * font, int pad_v
 
 static void show_edit_page(const char * file)
 {
+    shelf_ime_set_vis_cb(NULL);
     shelf_ime_hide();
     if (g_page_list) lv_obj_delete(g_page_list);
     if (g_page_edit) lv_obj_delete(g_page_edit);
@@ -374,6 +488,8 @@ static void show_edit_page(const char * file)
     g_list = NULL;
     g_empty = NULL;
     g_empty_search = NULL;
+    g_sheet = NULL;
+    g_save_btn = NULL;
     g_title = NULL;
     g_body = NULL;
     g_status = NULL;
@@ -405,15 +521,16 @@ static void show_edit_page(const char * file)
     if (hdr.subtitle) lv_obj_set_width(hdr.subtitle, 218);
     g_status = hdr.subtitle;
 
-    /* Tonal Save pill button (preserves "保存" label) + Delete icon button */
-    shelf_ui_button(page, 310, 38, 92, 44,
-                    SHELF_BTN_TONAL, "check", "保存", save_btn_cb, NULL);
+    /* Dirty-aware Save pill button (preserves "保存" label) + Delete icon button */
+    g_save_btn = shelf_ui_button(page, 310, 38, 92, 44,
+                                 SHELF_BTN_SECONDARY, "check", "保存", save_btn_cb, NULL);
     shelf_ui_button(page, 412, 36, SHELF_TOUCH_MIN, SHELF_TOUCH_MIN,
                     SHELF_BTN_ICON_TONAL, "delete", NULL, editor_delete_btn_cb, NULL);
 
-    /* Stationery Porcelain writing sheet */
-    lv_obj_t * sheet = shelf_ui_card_create(page, SHELF_MARGIN_X, 104,
-                                            SHELF_CONTENT_W, SHELF_HOME_SAFE_Y - 112);
+    /* Stationery Porcelain writing sheet — dynamically resizes above IME */
+    lv_obj_t * sheet = shelf_ui_card_create(page, SHELF_MARGIN_X, NOTE_SHEET_Y,
+                                            SHELF_CONTENT_W, NOTE_SHEET_H_FULL);
+    g_sheet = sheet;
 
     g_title = lv_textarea_create(sheet);
     style_stationery_textarea(g_title, SHELF_FONT_TITLE_MD, 10);
@@ -432,7 +549,7 @@ static void show_edit_page(const char * file)
     lv_textarea_set_placeholder_text(g_body, "写点什么…");
     lv_textarea_set_max_length(g_body, SHELF_NOTE_BODY_MAX - 1);
     lv_obj_set_pos(g_body, 0, 76);
-    lv_obj_set_size(g_body, SHELF_CONTENT_W, SHELF_HOME_SAFE_Y - 112 - 84);
+    lv_obj_set_size(g_body, SHELF_CONTENT_W, NOTE_SHEET_H_FULL - 84);
     lv_obj_set_style_text_line_space(g_body, 6, 0);
     lv_obj_add_event_cb(g_body, edit_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
@@ -441,6 +558,7 @@ static void show_edit_page(const char * file)
     g_loading = false;
     g_dirty = false;
     update_status(file ? "已保存" : "新笔记");
+    shelf_ime_set_vis_cb(notes_ime_vis_cb);
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
@@ -455,6 +573,8 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     g_list = NULL;
     g_empty = NULL;
     g_empty_search = NULL;
+    g_sheet = NULL;
+    g_save_btn = NULL;
     g_title = NULL;
     g_body = NULL;
     g_status = NULL;
@@ -467,6 +587,7 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     free(g_items);
     g_items = (shelf_note_info_t *) calloc(NOTES_INITIAL_MAX, sizeof(shelf_note_info_t));
     shelf_notes_init();
+    shelf_ui_register_back_handler(notes_back_handler);
     show_list_page();
 }
 
@@ -480,6 +601,8 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
+    shelf_ui_register_back_handler(NULL);
+    shelf_ime_set_vis_cb(NULL);
     close_modal();
     shelf_ime_hide();
     if (g_title && g_body && g_dirty) save_current();
@@ -491,6 +614,8 @@ static void app_destroy(void)
     g_list = NULL;
     g_empty = NULL;
     g_empty_search = NULL;
+    g_sheet = NULL;
+    g_save_btn = NULL;
     g_title = NULL;
     g_body = NULL;
     g_status = NULL;

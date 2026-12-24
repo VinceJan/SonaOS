@@ -28,6 +28,9 @@
 #define FILE_LIST_H       (SHELF_HOME_SAFE_Y - FILE_LIST_Y) /* 562 px */
 #define FILE_CRUMB_MAX    12
 
+extern void shelf_ui_show_toast(const char * msg);
+extern void shelf_ui_register_back_handler(bool (*fn)(void));
+
 typedef struct {
     char     name[FILE_NAME_MAX];
     bool     dir;
@@ -62,6 +65,7 @@ static char            g_dir[512];
 static char            g_crumb_paths[FILE_CRUMB_MAX][512];
 static file_entry_t *  g_entries;
 static int             g_entry_count;
+static bool            g_dir_truncated;
 
 static char            g_modal_path[600];
 static char            g_modal_mode; /* 'r' rename, 'd' delete, 'n' new folder, 'a' action sheet */
@@ -344,8 +348,8 @@ static void open_entry_by_index(int idx)
     if (is_audio_ext(en->name)) {
         open_audio_file(path);
     } else if (shelf_video_is_supported(path)) {
-        if (shelf_video_launch(path)) set_status("视频播放结束");
-        else set_status("无法启动视频播放器");
+        if (shelf_video_launch(path)) shelf_ui_show_toast("视频播放结束");
+        else shelf_ui_show_toast("无法启动视频播放器");
     } else if (shelf_image_ext_supported(en->name)) {
         const char ** vpaths = (const char **) calloc(160, sizeof(const char *));
         char (*vbufs)[800] = (char (*)[800]) calloc(160, 800);
@@ -370,7 +374,7 @@ static void open_entry_by_index(int idx)
         free(vbufs);
         free(vpaths);
     } else {
-        set_status("此文件类型暂不支持打开");
+        shelf_ui_show_toast("此文件类型暂不支持打开");
     }
 }
 
@@ -388,11 +392,11 @@ static void modal_confirm_cb(lv_event_t * e)
     lv_event_stop_bubbling(e);
     if (g_modal_mode == 'd') {
         if (unlink(g_modal_path) == 0) {
-            set_status("已删除");
+            shelf_ui_show_toast("已删除");
         } else if (rmdir(g_modal_path) == 0) {
-            set_status("已删除文件夹");
+            shelf_ui_show_toast("已删除文件夹");
         } else {
-            set_status("无法删除（文件夹可能不为空）");
+            shelf_ui_show_toast("无法删除（文件夹可能不为空）");
         }
         close_modal();
         refresh_dir();
@@ -400,17 +404,25 @@ static void modal_confirm_cb(lv_event_t * e)
     }
 
     const char * name = g_modal_input ? lv_textarea_get_text(g_modal_input) : "";
-    if (!name || !name[0] || strchr(name, '/') || strchr(name, '\\') ||
+    if (!name || !name[0]) {
+        shelf_ui_show_toast("请输入名称");
+        return;
+    }
+    if (strchr(name, '/') || strchr(name, '\\') ||
         strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        set_status("名称无效");
+        shelf_ui_show_toast("名称无效，不能包含 / 或 \\");
         return;
     }
 
     char target[800];
     if (g_modal_mode == 'n') {
         snprintf(target, sizeof(target), "%s/%s", g_dir, name);
-        if (mkdir(target, 0755) == 0) set_status("已新建文件夹");
-        else set_status("新建文件夹失败");
+        if (mkdir(target, 0755) == 0) {
+            shelf_ui_show_toast("已新建文件夹");
+        } else {
+            shelf_ui_show_toast(errno == EEXIST ? "文件夹已存在" : "新建文件夹失败");
+            return;
+        }
     } else if (g_modal_mode == 'r') {
         char parent_path[600];
         snprintf(parent_path, sizeof(parent_path), "%s", g_modal_path);
@@ -418,8 +430,12 @@ static void modal_confirm_cb(lv_event_t * e)
         if (slash) {
             *slash = '\0';
             snprintf(target, sizeof(target), "%s/%s", parent_path, name);
-            if (rename(g_modal_path, target) == 0) set_status("已重命名");
-            else set_status("重命名失败");
+            if (rename(g_modal_path, target) == 0) {
+                shelf_ui_show_toast("已重命名");
+            } else {
+                shelf_ui_show_toast(errno == EEXIST ? "目标名称已存在" : "重命名失败");
+                return;
+            }
         }
     }
     shelf_ime_hide();
@@ -619,10 +635,12 @@ static void refresh_dir(void)
     shelf_ime_hide();
     close_modal();
     g_entry_count = 0;
+    g_dir_truncated = false;
 
     DIR * d = opendir(g_dir);
     if (!d) {
         set_status("无法读取目录");
+        shelf_ui_show_toast("无法读取目录");
         rebuild_breadcrumbs();
         lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
         if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
@@ -630,8 +648,12 @@ static void refresh_dir(void)
     }
 
     struct dirent * ent;
-    while (g_entries && (ent = readdir(d)) != NULL && g_entry_count < FILE_MAX_ENTRIES) {
+    while (g_entries && (ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
+        if (g_entry_count >= FILE_MAX_ENTRIES) {
+            g_dir_truncated = true;
+            break;
+        }
         char path[800];
         snprintf(path, sizeof(path), "%s/%s", g_dir, ent->d_name);
         struct stat st;
@@ -660,13 +682,17 @@ static void refresh_dir(void)
         if (g_empty) lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
         sync_visible_rows();
         char sub[64];
-        snprintf(sub, sizeof(sub), "%d 个项目", g_entry_count);
+        if (g_dir_truncated) {
+            snprintf(sub, sizeof(sub), "仅显示前 %d 项", FILE_MAX_ENTRIES);
+        } else {
+            snprintf(sub, sizeof(sub), "%d 个项目", g_entry_count);
+        }
         set_status(sub);
     } else {
         lv_obj_add_flag(g_card, LV_OBJ_FLAG_HIDDEN);
         if (g_empty) lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
         sync_visible_rows();
-        set_status("空文件夹");
+        set_status("0 个项目");
     }
 }
 
@@ -674,6 +700,21 @@ static void viewer_changed_cb(void * ud)
 {
     (void) ud;
     if (g_parent && g_list) refresh_dir();
+}
+
+static bool files_back_handler(void)
+{
+    if (shelf_gallery_handle_back()) return true;
+    if (g_modal) {
+        shelf_ime_hide();
+        close_modal();
+        return true;
+    }
+    if (strcmp(g_dir, g_root) != 0) {
+        go_parent();
+        return true;
+    }
+    return false;
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
@@ -783,6 +824,7 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     lv_obj_add_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
 
     shelf_gallery_set_change_cb(viewer_changed_cb, NULL);
+    shelf_ui_register_back_handler(files_back_handler);
 
     shelf_otg_state_t ost;
     shelf_otg_get_state(&ost);
@@ -810,6 +852,7 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
+    shelf_ui_register_back_handler(NULL);
     shelf_gallery_set_change_cb(NULL, NULL);
     shelf_gallery_close_viewer();
     close_modal();

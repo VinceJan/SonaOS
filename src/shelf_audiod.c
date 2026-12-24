@@ -23,9 +23,11 @@
 #include "shelf_eq.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/input.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -35,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -43,7 +46,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_VOLUME 60
+#define DEFAULT_VOLUME 45
+#define DEFAULT_VOL_INTERNAL 45
+#define DEFAULT_VOL_USB_DAC 45
+#define DEFAULT_VOL_BLUETOOTH 50
 #define HW_VOLUME_MAX_RAW 230
 #define PERIOD_FRAMES 1024
 #define MAX_PENDING_FRAMES (PERIOD_FRAMES * 4)
@@ -53,12 +59,31 @@ typedef struct {
     bool muted;
     int use_sw_gain;
     int sw_gain_percent;
+    int vol_internal;
+    int vol_usb_dac;
+    int vol_bluetooth;
+    int max_volume;             /* 50..100, default 100 */
+    int boot_volume_limit;      /* 0 (off) or 20..80, default 0 */
+    bool auto_pause_disconnect; /* default true */
+    bool output_dirty;
+    uint64_t output_dirty_since;
+    uint32_t disconnect_seq;
+    char disconnect_reason[24];
+    bool initialized;
     char output[32];
     char output_pref[32];
     char output_cfg_path[PATH_MAX];
     bool usb_present;
     int usb_card;
     char usb_label[64];
+    /* 3.5mm headphone jack presence (target Linux; safe no-op on host). */
+    char hp_sysfs_path[160];
+    bool hp_sysfs_extcon;
+    int hp_evdev_fd;
+    int hp_sw_code;
+    bool hp_known;
+    bool hp_plugged;
+    bool bt_hci_seen;
     shelf_eq_config_t eq;
     char eq_cfg_path[PATH_MAX];
     bool eq_dirty;
@@ -125,6 +150,256 @@ static void apply_volume(void)
     shelf_log("volume: %d%% -> raw %d, hardware=%s, software-gain=%d%%%s",
               g.volume, raw, hw ? "yes" : "no", g.sw_gain_percent,
               g.muted ? " (muted)" : "");
+}
+
+static int * route_vol_ptr(const char * route)
+{
+    if (route && strcmp(route, "usb_dac") == 0) return &g.vol_usb_dac;
+    if (route && strcmp(route, "bluetooth") == 0) return &g.vol_bluetooth;
+    return &g.vol_internal;
+}
+
+static void mark_output_dirty(void)
+{
+    g.output_dirty = true;
+    g.output_dirty_since = monotonic_ms();
+}
+
+static int clamp_volume(int v)
+{
+    if (v < 0) v = 0;
+    if (v > g.max_volume) v = g.max_volume;
+    if (v > 100) v = 100;
+    return v;
+}
+
+/* Saves current route's volume and restores target route's saved volume,
+ * clamped to max_volume. */
+static void switch_route_volume(const char * old_route, const char * new_route)
+{
+    if (g.initialized && old_route && old_route[0])
+        *route_vol_ptr(old_route) = g.volume;
+    snprintf(g.output, sizeof(g.output), "%s", new_route);
+    g.volume = clamp_volume(*route_vol_ptr(new_route));
+    apply_volume();
+    if (g.initialized) mark_output_dirty();
+}
+
+static bool compute_dsp_active(void)
+{
+    if (g.client_fd >= 0) return g.dsp.active;
+    if (g.eq.tone_mode == SHELF_TONE_GRAPHIC && g.eq.enabled) {
+        for (int i = 0; i < SHELF_EQ_BANDS; i++)
+            if (g.eq.gain_db[i] != 0) return true;
+    } else if (g.eq.tone_mode == SHELF_TONE_PEQ && g.eq.peq_enabled) {
+        if (fabsf(g.eq.peq_preamp_db) > 0.01f) return true;
+        for (int i = 0; i < SHELF_PEQ_BANDS; i++)
+            if (g.eq.peq[i].enabled && fabsf(g.eq.peq[i].gain_db) > 0.01f) return true;
+    } else if (g.eq.tone_mode == SHELF_TONE_MSEB && g.eq.mseb_enabled) {
+        for (int i = 0; i < SHELF_MSEB_CONTROLS; i++)
+            if (g.eq.mseb[i] != 0) return true;
+    }
+    if (g.eq.anti_enabled && g.eq.anti_level > 0) return true;
+    if (g.eq.bass_enabled && g.eq.bass_level > 0) return true;
+    if (g.eq.haas_enabled && g.eq.haas_level > 0) return true;
+    if (g.eq.crossfeed_enabled && g.eq.crossfeed > 0.0005f) return true;
+    if (g.eq.width_enabled && fabsf(g.eq.width - 1.0f) > 0.001f) return true;
+    return false;
+}
+
+static const char * current_tone_mode_name(void)
+{
+    if (g.eq.tone_mode == SHELF_TONE_GRAPHIC && g.eq.enabled) return "graphic";
+    if (g.eq.tone_mode == SHELF_TONE_PEQ && g.eq.peq_enabled) return "peq";
+    if (g.eq.tone_mode == SHELF_TONE_MSEB && g.eq.mseb_enabled) return "mseb";
+    return "off";
+}
+
+/* ---- Auto-pause on output disconnect ---- */
+
+static bool music_is_playing(void)
+{
+    if (g.client_fd >= 0 && strcmp(g.client_app, "music") == 0)
+        return true;
+    FILE * f = fopen("/tmp/shelfd.state", "r");
+    if (!f) return false;
+    char line[128];
+    bool playing = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "state=playing", 13) == 0 &&
+            (line[13] == '\n' || line[13] == '\r' || line[13] == '\0')) {
+            playing = true;
+            break;
+        }
+    }
+    fclose(f);
+    return playing;
+}
+
+static void send_music_pause(void)
+{
+    int fd = open("/tmp/shelfd.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    const char * cmd = "pause\n";
+    ssize_t w = write(fd, cmd, 6);
+    (void) w;
+    close(fd);
+    shelf_log("output: auto-pause sent to shelf-musicd");
+}
+
+static void write_state(void);
+
+static void on_output_disconnected(const char * reason)
+{
+    bool playing = music_is_playing();
+    g.disconnect_seq++;
+    snprintf(g.disconnect_reason, sizeof(g.disconnect_reason), "%s",
+             (reason && reason[0]) ? reason : "unknown");
+    shelf_log("output: disconnected (%s, playing=%d, auto_pause=%d, seq=%u)",
+              g.disconnect_reason, playing ? 1 : 0,
+              g.auto_pause_disconnect ? 1 : 0, (unsigned) g.disconnect_seq);
+    if (g.auto_pause_disconnect && playing)
+        send_music_pause();
+    write_state();
+}
+
+/* ---- Lightweight 3.5mm headphone jack monitor (safe no-op on host) ---- */
+
+static int hp_jack_read_raw(void)
+{
+#ifdef HOST_PREVIEW
+    return -1;
+#else
+    if (g.hp_sysfs_path[0]) {
+        FILE * f = fopen(g.hp_sysfs_path, "r");
+        if (!f) return -1;
+        char buf[256];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        if (!g.hp_sysfs_extcon) return atoi(buf) > 0 ? 1 : 0;
+        if (strstr(buf, "HEADPHONE=1") || strstr(buf, "HEADSET=1") ||
+            strstr(buf, "LINE-OUT=1"))
+            return 1;
+        return 0;
+    }
+    if (g.hp_evdev_fd >= 0) {
+        struct input_event ev;
+        while (read(g.hp_evdev_fd, &ev, sizeof(ev)) == (ssize_t) sizeof(ev)) { }
+        unsigned long sw[SW_MAX / (8 * sizeof(unsigned long)) + 2];
+        memset(sw, 0, sizeof(sw));
+        if (ioctl(g.hp_evdev_fd, EVIOCGSW(sizeof(sw)), sw) < 0) return -1;
+        size_t word = (size_t) g.hp_sw_code / (8u * sizeof(unsigned long));
+        unsigned int bit = (unsigned int) g.hp_sw_code % (8u * sizeof(unsigned long));
+        return (sw[word] & (1UL << bit)) != 0 ? 1 : 0;
+    }
+    return -1;
+#endif
+}
+
+static void hp_jack_init(void)
+{
+    g.hp_sysfs_path[0] = '\0';
+    g.hp_sysfs_extcon = false;
+    g.hp_evdev_fd = -1;
+    g.hp_sw_code = SW_HEADPHONE_INSERT;
+    g.hp_known = false;
+    g.hp_plugged = false;
+#ifdef HOST_PREVIEW
+    return;
+#else
+    static const char * const switch_paths[] = {
+        "/sys/class/switch/h2w/state",
+        "/sys/class/switch/headset/state",
+        "/sys/class/switch/headphone/state",
+    };
+    for (size_t i = 0; i < sizeof(switch_paths) / sizeof(switch_paths[0]); i++) {
+        if (access(switch_paths[i], R_OK) == 0) {
+            snprintf(g.hp_sysfs_path, sizeof(g.hp_sysfs_path), "%s", switch_paths[i]);
+            g.hp_sysfs_extcon = false;
+            break;
+        }
+    }
+    if (!g.hp_sysfs_path[0]) {
+        DIR * d = opendir("/sys/class/extcon");
+        if (d) {
+            struct dirent * ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (ent->d_name[0] == '.') continue;
+                char p[160];
+                snprintf(p, sizeof(p), "/sys/class/extcon/%s/state", ent->d_name);
+                FILE * f = fopen(p, "r");
+                if (!f) continue;
+                char buf[256];
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                buf[n] = '\0';
+                if (strstr(buf, "HEADPHONE") || strstr(buf, "HEADSET") ||
+                    strstr(buf, "LINE-OUT")) {
+                    snprintf(g.hp_sysfs_path, sizeof(g.hp_sysfs_path), "%s", p);
+                    g.hp_sysfs_extcon = true;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+    }
+    if (!g.hp_sysfs_path[0]) {
+        for (int i = 0; i < 16; i++) {
+            char p[64];
+            snprintf(p, sizeof(p), "/dev/input/event%d", i);
+            int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) continue;
+            unsigned long bits[SW_MAX / (8 * sizeof(unsigned long)) + 2];
+            memset(bits, 0, sizeof(bits));
+            int sw_found = -1;
+            if (ioctl(fd, EVIOCGBIT(EV_SW, sizeof(bits)), bits) >= 0) {
+                static const int codes[] = { SW_HEADPHONE_INSERT, SW_LINEOUT_INSERT };
+                for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
+                    size_t w = (size_t) codes[c] / (8u * sizeof(unsigned long));
+                    unsigned int b = (unsigned int) codes[c] % (8u * sizeof(unsigned long));
+                    if (bits[w] & (1UL << b)) { sw_found = codes[c]; break; }
+                }
+            }
+            if (sw_found >= 0) {
+                g.hp_evdev_fd = fd;
+                g.hp_sw_code = sw_found;
+                break;
+            }
+            close(fd);
+        }
+    }
+    int v = hp_jack_read_raw();
+    if (v >= 0) {
+        g.hp_known = true;
+        g.hp_plugged = (v != 0);
+        shelf_log("output: headphone jack monitor ready (%s, plugged=%d)",
+                  g.hp_sysfs_path[0] ? g.hp_sysfs_path : "evdev",
+                  g.hp_plugged ? 1 : 0);
+    }
+#endif
+}
+
+static void hp_jack_poll(void)
+{
+    int v = hp_jack_read_raw();
+    if (v < 0) return;
+    bool plugged = (v != 0);
+    if (!g.hp_known) {
+        g.hp_known = true;
+        g.hp_plugged = plugged;
+        return;
+    }
+    if (g.hp_plugged && !plugged) {
+        g.hp_plugged = false;
+        if (strcmp(g.output, "internal") == 0)
+            on_output_disconnected("headphone");
+        else
+            write_state();
+    } else if (g.hp_plugged != plugged) {
+        g.hp_plugged = plugged;
+        write_state();
+    }
 }
 
 /* ---- Bluetooth output via BlueALSA's ALSA plugin (aplay child) ---- */
@@ -260,6 +535,14 @@ static void write_state(void)
     fprintf(f, "streaming=%d\n", streaming ? 1 : 0);
     fprintf(f, "source=%s\n", streaming ? g.client_app : "");
     fprintf(f, "rate=%u\n", streaming ? g.rate : 0u);
+    fprintf(f, "max_volume=%d\n", g.max_volume);
+    fprintf(f, "boot_vol_limit=%d\n", g.boot_volume_limit);
+    fprintf(f, "auto_pause_disconnect=%d\n", g.auto_pause_disconnect ? 1 : 0);
+    fprintf(f, "disconnect_seq=%u\n", (unsigned) g.disconnect_seq);
+    fprintf(f, "disconnect_reason=%s\n", g.disconnect_reason);
+    fprintf(f, "dsp_active=%d\n", compute_dsp_active() ? 1 : 0);
+    fprintf(f, "tone_mode_name=%s\n", current_tone_mode_name());
+    fprintf(f, "headphone_plugged=%d\n", g.hp_known ? (g.hp_plugged ? 1 : 0) : -1);
     fclose(f);
     rename(SHELF_AUDIOD_STATE ".tmp", SHELF_AUDIOD_STATE);
 }
@@ -338,6 +621,8 @@ static int output_card_for(const char * name)
 static int retarget_output(const char * target)
 {
     if (strcmp(g.output, target) == 0) return 0;
+    char prev_output[32];
+    snprintf(prev_output, sizeof(prev_output), "%s", g.output);
     if (g.client_fd >= 0) {
         if (strcmp(target, "bluetooth") == 0) {
             if (!bt_output_open(g.rate)) return -1;
@@ -351,16 +636,47 @@ static int retarget_output(const char * target)
             g.aout = na;
         }
     }
-    snprintf(g.output, sizeof(g.output), "%s", target);
-    shelf_log("output: route %s", g.output);
+    switch_route_volume(prev_output, target);
+    shelf_log("output: route %s -> %s (vol=%d%%)", prev_output, g.output, g.volume);
     return 0;
+}
+
+static void handle_bt_disconnect_fallback(void)
+{
+    on_output_disconnected("bluetooth");
+    if (g.client_fd >= 0) stream_reset("bluetooth disconnected");
+    snprintf(g.output_pref, sizeof(g.output_pref), "internal");
+    if (strcmp(g.output, "internal") != 0)
+        switch_route_volume(g.output, "internal");
+    else
+        mark_output_dirty();
+    write_state();
 }
 
 static void update_output_presence(void)
 {
     shelf_aout_prepare_host_mode();
-    if (strcmp(g.output_pref, "bluetooth") == 0 && g.client_fd < 0)
-        snprintf(g.output, sizeof(g.output), "bluetooth");
+
+    /* Check unexpected Bluetooth aplay exit or controller removal. */
+    if (g.bt_active && g.bt_pid > 0) {
+        pid_t w = waitpid(g.bt_pid, NULL, WNOHANG);
+        if (w == g.bt_pid || (w < 0 && errno == ECHILD)) {
+            g.bt_pid = -1;
+            handle_bt_disconnect_fallback();
+        }
+    }
+    bool hci = access("/sys/class/bluetooth/hci0", F_OK) == 0;
+    if (hci) {
+        g.bt_hci_seen = true;
+    } else if (g.initialized && g.bt_hci_seen && strcmp(g.output, "bluetooth") == 0) {
+        g.bt_hci_seen = false;
+        handle_bt_disconnect_fallback();
+    }
+
+    if (strcmp(g.output_pref, "bluetooth") == 0 && g.client_fd < 0 &&
+        strcmp(g.output, "bluetooth") != 0)
+        switch_route_volume(g.output, "bluetooth");
+
     shelf_aout_device_t devs[SHELF_AOUT_MAX_DEVICES];
     int n = shelf_aout_list_devices(devs, SHELF_AOUT_MAX_DEVICES);
     bool usb = false;
@@ -378,6 +694,7 @@ static void update_output_presence(void)
         return;
 
     bool had = g.usb_present;
+    bool was_usb_active = strcmp(g.output, "usb_dac") == 0;
     g.usb_present = usb;
     g.usb_card = card;
     snprintf(g.usb_label, sizeof(g.usb_label), "%s", label);
@@ -386,6 +703,9 @@ static void update_output_presence(void)
     else if (had)
         shelf_log("output: USB DAC removed");
 
+    if (g.initialized && had && !usb && was_usb_active)
+        on_output_disconnected("usb_dac");
+
     const char * target = effective_output();
     if (strcmp(g.output, target) == 0) {
         write_state();
@@ -393,17 +713,12 @@ static void update_output_presence(void)
     }
     if (strcmp(target, "internal") == 0) {
         if (g.client_fd >= 0) stream_reset("output removed");
-        snprintf(g.output, sizeof(g.output), "internal");
-        apply_volume();
+        switch_route_volume(g.output, "internal");
     } else if (strcmp(target, "bluetooth") == 0) {
         if (retarget_output("bluetooth") != 0)
             shelf_log("output: cannot open Bluetooth output");
-        else
-            apply_volume();
     } else if (retarget_output("usb_dac") != 0) {
         shelf_log("output: cannot open USB DAC %s", g.usb_label);
-    } else {
-        apply_volume();
     }
     write_state();
 }
@@ -412,20 +727,50 @@ static void load_output_cfg(void)
 {
     snprintf(g.output_pref, sizeof(g.output_pref), "internal");
     snprintf(g.output, sizeof(g.output), "internal");
+    g.vol_internal = DEFAULT_VOL_INTERNAL;
+    g.vol_usb_dac = DEFAULT_VOL_USB_DAC;
+    g.vol_bluetooth = DEFAULT_VOL_BLUETOOTH;
+    g.max_volume = 100;
+    g.boot_volume_limit = 0;
+    g.auto_pause_disconnect = true;
     FILE * f = fopen(g.output_cfg_path, "r");
     if (!f) return;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         char * nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
-        if (strncmp(line, "output=", 7) != 0) continue;
-        const char * v = line + 7;
-        if (strcmp(v, "usb_dac") == 0)
-            snprintf(g.output_pref, sizeof(g.output_pref), "usb_dac");
-        else if (strcmp(v, "bluetooth") == 0)
-            snprintf(g.output_pref, sizeof(g.output_pref), "bluetooth");
-        else if (strcmp(v, "internal") == 0)
-            snprintf(g.output_pref, sizeof(g.output_pref), "internal");
+        if (!line[0] || line[0] == '#') continue;
+        char * eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char * k = line;
+        const char * v = eq + 1;
+        if (strcmp(k, "output") == 0) {
+            if (strcmp(v, "usb_dac") == 0)
+                snprintf(g.output_pref, sizeof(g.output_pref), "usb_dac");
+            else if (strcmp(v, "bluetooth") == 0)
+                snprintf(g.output_pref, sizeof(g.output_pref), "bluetooth");
+            else if (strcmp(v, "internal") == 0)
+                snprintf(g.output_pref, sizeof(g.output_pref), "internal");
+        } else if (strcmp(k, "vol_internal") == 0) {
+            int x = atoi(v);
+            g.vol_internal = x < 0 ? 0 : (x > 100 ? 100 : x);
+        } else if (strcmp(k, "vol_usb_dac") == 0) {
+            int x = atoi(v);
+            g.vol_usb_dac = x < 0 ? 0 : (x > 100 ? 100 : x);
+        } else if (strcmp(k, "vol_bluetooth") == 0) {
+            int x = atoi(v);
+            g.vol_bluetooth = x < 0 ? 0 : (x > 100 ? 100 : x);
+        } else if (strcmp(k, "max_volume") == 0) {
+            int x = atoi(v);
+            g.max_volume = x < 50 ? 50 : (x > 100 ? 100 : x);
+        } else if (strcmp(k, "boot_volume_limit") == 0) {
+            int x = atoi(v);
+            if (x <= 0) g.boot_volume_limit = 0;
+            else g.boot_volume_limit = x < 20 ? 20 : (x > 80 ? 80 : x);
+        } else if (strcmp(k, "auto_pause_disconnect") == 0) {
+            g.auto_pause_disconnect = atoi(v) != 0;
+        }
     }
     fclose(f);
 }
@@ -440,7 +785,14 @@ static void save_output_cfg(void)
         shelf_log("cannot write %s: %s", g.output_cfg_path, strerror(errno));
         return;
     }
-    fprintf(f, "# shelf audio output\noutput=%s\n", g.output_pref);
+    fprintf(f, "# shelf audio output\n");
+    fprintf(f, "output=%s\n", g.output_pref);
+    fprintf(f, "auto_pause_disconnect=%d\n", g.auto_pause_disconnect ? 1 : 0);
+    fprintf(f, "vol_internal=%d\n", g.vol_internal);
+    fprintf(f, "vol_usb_dac=%d\n", g.vol_usb_dac);
+    fprintf(f, "vol_bluetooth=%d\n", g.vol_bluetooth);
+    fprintf(f, "max_volume=%d\n", g.max_volume);
+    fprintf(f, "boot_volume_limit=%d\n", g.boot_volume_limit);
     fflush(f);
     int fd = fileno(f);
     if (fd >= 0) fsync(fd);
@@ -486,7 +838,8 @@ static void handle_stream(void)
         size_t left_frames = g.pending_bytes / frame_bytes;
         if (left_frames > 0) {
             if (process_frames(g.pcm, (uint32_t) left_frames) != 0) {
-                stream_reset("output error");
+                if (g.bt_active) handle_bt_disconnect_fallback();
+                else stream_reset("output error");
                 return;
             }
         }
@@ -496,7 +849,8 @@ static void handle_stream(void)
     g.pending_bytes += (size_t) n;
     while (g.pending_bytes >= period_bytes) {
         if (process_frames(g.pcm, PERIOD_FRAMES) != 0) {
-            stream_reset("output error");
+            if (g.bt_active) handle_bt_disconnect_fallback();
+            else stream_reset("output error");
             return;
         }
         g.pending_bytes -= period_bytes;
@@ -618,15 +972,45 @@ static void handle_ctl_line(int fd, char * line)
                    g.client_fd >= 0 ? g.rate : 0u,
                    g.client_fd >= 0 ? g.client_app : "");
     } else if (strncmp(cmd, "set_volume ", 11) == 0) {
-        int v = atoi(cmd + 11);
-        if (v < 0) v = 0;
-        if (v > 100) v = 100;
-        if (v != g.volume) {
+        int v = clamp_volume(atoi(cmd + 11));
+        if (v != g.volume || *route_vol_ptr(g.output) != v) {
             g.volume = v;
+            *route_vol_ptr(g.output) = v;
+            mark_output_dirty();
             apply_volume();
             write_state();
         }
         reply_line(fd, "ok volume=%d", g.volume);
+    } else if (strncmp(cmd, "set_max_volume ", 15) == 0) {
+        int mv = clamp_int_range(atoi(cmd + 15), 50, 100);
+        g.max_volume = mv;
+        if (g.volume > g.max_volume) {
+            g.volume = g.max_volume;
+            *route_vol_ptr(g.output) = g.volume;
+            apply_volume();
+        }
+        mark_output_dirty();
+        write_state();
+        reply_line(fd, "ok max_volume=%d volume=%d", g.max_volume, g.volume);
+    } else if (strncmp(cmd, "set_boot_volume_limit ", 22) == 0) {
+        int bv = atoi(cmd + 22);
+        g.boot_volume_limit = bv <= 0 ? 0 : clamp_int_range(bv, 20, 80);
+        mark_output_dirty();
+        write_state();
+        reply_line(fd, "ok boot_vol_limit=%d", g.boot_volume_limit);
+    } else if (strncmp(cmd, "set_auto_pause ", 15) == 0) {
+        g.auto_pause_disconnect = atoi(cmd + 15) != 0;
+        mark_output_dirty();
+        write_state();
+        reply_line(fd, "ok auto_pause_disconnect=%d", g.auto_pause_disconnect ? 1 : 0);
+    } else if (strncmp(cmd, "output_disconnected ", 20) == 0) {
+        const char * reason = cmd + 20;
+        if (strcmp(reason, "bluetooth") == 0) {
+            handle_bt_disconnect_fallback();
+        } else {
+            on_output_disconnected(reason);
+        }
+        reply_line(fd, "ok disconnect_seq=%u", (unsigned) g.disconnect_seq);
     } else if (strncmp(cmd, "set_mute ", 9) == 0) {
         g.muted = atoi(cmd + 9) != 0;
         shelf_log("mute: %s", g.muted ? "on" : "off");
@@ -647,10 +1031,10 @@ static void handle_ctl_line(int fd, char * line)
         } else {
             snprintf(g.output_pref, sizeof(g.output_pref), "%s", name);
             save_output_cfg();
-            apply_volume();
-            shelf_log("output: selected %s", g.output_pref);
+            g.output_dirty = false;
+            shelf_log("output: selected %s (vol=%d%%)", g.output_pref, g.volume);
             write_state();
-            reply_line(fd, "ok output=%s", g.output);
+            reply_line(fd, "ok output=%s volume=%d", g.output, g.volume);
         }
     } else if (strcmp(cmd, "eq on") == 0) {
         g.eq.enabled = true;
@@ -991,8 +1375,7 @@ static void handle_pcm_accept(int pcm_fd)
     g.pcm = pcm;
     g.pending_bytes = 0;
     if (strcmp(g.output, target) != 0) {
-        snprintf(g.output, sizeof(g.output), "%s", target);
-        apply_volume();
+        switch_route_volume(g.output, target);
     }
     shelf_dsp_init(&g.dsp, (int) rate, &g.eq);
     shelf_log("pcm: stream from %s (%luHz, %lu ch, priority %d, output %s card %d)",
@@ -1009,7 +1392,14 @@ int main(void)
 
     memset(&g, 0, sizeof(g));
     g.client_fd = -1;
+    g.hp_evdev_fd = -1;
     g.volume = DEFAULT_VOLUME;
+    g.vol_internal = DEFAULT_VOL_INTERNAL;
+    g.vol_usb_dac = DEFAULT_VOL_USB_DAC;
+    g.vol_bluetooth = DEFAULT_VOL_BLUETOOTH;
+    g.max_volume = 100;
+    g.boot_volume_limit = 0;
+    g.auto_pause_disconnect = true;
     snprintf(g.output_pref, sizeof(g.output_pref), "internal");
     snprintf(g.output, sizeof(g.output), "internal");
 
@@ -1017,7 +1407,16 @@ int main(void)
 
     shelf_path(g.output_cfg_path, sizeof(g.output_cfg_path), "/output.cfg");
     load_output_cfg();
+    hp_jack_init();
     update_output_presence();
+    {
+        int start_vol = clamp_volume(*route_vol_ptr(g.output));
+        if (g.boot_volume_limit > 0 && start_vol > g.boot_volume_limit)
+            start_vol = g.boot_volume_limit;
+        g.volume = start_vol;
+    }
+    g.output_dirty = false;
+    g.initialized = true;
     apply_volume();
 
     shelf_path(g.eq_cfg_path, sizeof(g.eq_cfg_path), "/audio.cfg");
@@ -1036,6 +1435,7 @@ int main(void)
 
     uint64_t last_state = monotonic_ms();
     uint64_t last_output_poll = last_state;
+    uint64_t last_hp_poll = last_state;
     while (!g.quit) {
         struct pollfd fds[3];
         fds[0].fd = ctl_fd;
@@ -1063,6 +1463,10 @@ int main(void)
         }
 
         uint64_t now = monotonic_ms();
+        if (now - last_hp_poll >= 250) {
+            hp_jack_poll();
+            last_hp_poll = now;
+        }
         if (now - last_state >= 500) {
             write_state();
             last_state = now;
@@ -1071,6 +1475,10 @@ int main(void)
             update_output_presence();
             last_output_poll = now;
         }
+        if (g.output_dirty && now - g.output_dirty_since >= 1200) {
+            save_output_cfg();
+            g.output_dirty = false;
+        }
         if (g.eq_dirty && now - g.eq_dirty_since >= 1200) {
             if (!shelf_eq_save(g.eq_cfg_path, &g.eq))
                 shelf_log("cannot write %s: %s", g.eq_cfg_path, strerror(errno));
@@ -1078,12 +1486,20 @@ int main(void)
         }
     }
 
+    if (g.output_dirty) {
+        save_output_cfg();
+        g.output_dirty = false;
+    }
     if (g.eq_dirty) {
         if (!shelf_eq_save(g.eq_cfg_path, &g.eq))
             shelf_log("cannot write %s: %s", g.eq_cfg_path, strerror(errno));
         g.eq_dirty = false;
     }
     if (g.client_fd >= 0) stream_reset("shutdown");
+    if (g.hp_evdev_fd >= 0) {
+        close(g.hp_evdev_fd);
+        g.hp_evdev_fd = -1;
+    }
     close(ctl_fd);
     close(pcm_fd);
     unlink(SHELF_AUDIOD_CTL);

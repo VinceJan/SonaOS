@@ -201,8 +201,14 @@ static void rebuild_list(void)
             lv_obj_remove_flag(g_empty, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(g_empty);
         }
-        set_status("暂无视频");
+        set_status("本地 MPEG-1 视频");
     }
+}
+
+static void refresh_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    rebuild_list();
 }
 
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
@@ -218,8 +224,8 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     free(g_items);
     g_items = (video_item_t *) calloc(VIDEO_MAX_ITEMS, sizeof(video_item_t));
 
-    shelf_header_t hdr = shelf_ui_header_large(parent, "视频", "正在扫描...",
-                                               NULL, NULL, NULL, NULL);
+    shelf_header_t hdr = shelf_ui_header_large(parent, "视频", "本地 MPEG-1 视频",
+                                               "refresh", NULL, refresh_cb, NULL);
     g_subtitle = hdr.subtitle;
 
     g_list = shelf_ui_scroll_col(parent, 0, VIDEO_LIST_Y, SHELF_W, VIDEO_LIST_H);

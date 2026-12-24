@@ -81,10 +81,17 @@ bool shelf_audio_read_state(shelf_audio_state_t * out)
         else if (strcmp(key, "rgain") == 0) copy_line(out->rgain, sizeof(out->rgain), val);
         else if (strcmp(key, "queue") == 0) out->queue = atoi(val);
         else if (strcmp(key, "qpos") == 0) out->qpos = atoi(val);
+        else if (strcmp(key, "scan_found") == 0) out->scan_found = atoi(val);
+        else if (strcmp(key, "sleep_mode") == 0) copy_line(out->sleep_mode, sizeof(out->sleep_mode), val);
+        else if (strcmp(key, "sleep_rem") == 0) out->sleep_rem = atoi(val);
+        else if (strcmp(key, "sleep_shutdown") == 0) out->sleep_shutdown = atoi(val) != 0;
+        else if (strcmp(key, "sleep_fired") == 0)
+            out->sleep_fired = (uint32_t) strtoul(val, NULL, 10);
     }
     fclose(f);
     if (!out->mode[0]) snprintf(out->mode, sizeof(out->mode), "repeat_all");
     if (!out->rgain[0]) snprintf(out->rgain, sizeof(out->rgain), "off");
+    if (!out->sleep_mode[0]) snprintf(out->sleep_mode, sizeof(out->sleep_mode), "off");
     return have_state;
 }
 
@@ -183,6 +190,39 @@ int shelf_audio_read_queue(int * indices, int max, int * count)
     fclose(f);
     if (count) *count = n;
     return n;
+}
+
+int shelf_audio_sleep_off(void)
+{
+    return shelf_audio_command("sleep off");
+}
+
+int shelf_audio_sleep_track(bool shutdown)
+{
+    return shelf_audio_command("sleep track %d", shutdown ? 1 : 0);
+}
+
+int shelf_audio_sleep_timer(int minutes, bool shutdown)
+{
+    if (minutes <= 0) return shelf_audio_sleep_off();
+    return shelf_audio_command("sleep %d %d", minutes, shutdown ? 1 : 0);
+}
+
+int shelf_audio_rescan(void)
+{
+    return shelf_audio_command("rescan");
+}
+
+int shelf_audio_queue_insert_next(int lib_idx)
+{
+    if (lib_idx < 0) return -1;
+    return shelf_audio_command("queue_insert_next %d", lib_idx);
+}
+
+int shelf_audio_queue_append(int lib_idx)
+{
+    if (lib_idx < 0) return -1;
+    return shelf_audio_command("queue_append %d", lib_idx);
 }
 
 void shelf_audio_track_title(const char * path, char * out, size_t size)

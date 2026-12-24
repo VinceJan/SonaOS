@@ -39,6 +39,11 @@ typedef struct {
     char rgain[8];     /* off, track, album */
     int queue;         /* active playback queue length, 0 = use whole library */
     int qpos;          /* current position inside the queue */
+    int scan_found;    /* files discovered so far during scan/rescan */
+    char sleep_mode[12];  /* "off", "track", "timer" */
+    int sleep_rem;        /* remaining seconds (timer or current track) */
+    bool sleep_shutdown;  /* true if shutdown requested on sleep fire */
+    uint32_t sleep_fired; /* monotonically incremented when sleep fires */
 } shelf_audio_state_t;
 
 /* One row of /tmp/shelfd.list. */
@@ -63,6 +68,14 @@ void shelf_audio_free_list(shelf_audio_track_t * tracks, int count);
 /* Independent playback queue: global track indices in play order. */
 int shelf_audio_write_queue(const int * indices, int count);
 int shelf_audio_read_queue(int * indices, int max, int * count);
+
+/* v2 music daemon controls: sleep timer, live rescan, play-next / append queue. */
+int shelf_audio_sleep_off(void);
+int shelf_audio_sleep_track(bool shutdown);
+int shelf_audio_sleep_timer(int minutes, bool shutdown);
+int shelf_audio_rescan(void);
+int shelf_audio_queue_insert_next(int lib_idx);
+int shelf_audio_queue_append(int lib_idx);
 
 void shelf_audio_track_title(const char * path, char * out, size_t size);
 void shelf_audio_format_time(uint64_t ms, char * out, size_t size);

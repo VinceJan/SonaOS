@@ -486,10 +486,16 @@ lv_obj_t * shelf_ui_chip(lv_obj_t * parent, int x, int y, int w, int h,
     lv_obj_clear_flag(chip, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_style(chip, selected ? &g_shelf_styles.chip_selected : &g_shelf_styles.chip_idle, 0);
     lv_obj_add_style(chip, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+    /* Disabled chip loses terracotta highlight tint cleanly and restores on re-enable */
+    lv_obj_set_style_bg_color(chip, lv_color_hex(SHELF_COL_SURFACE_LOW), LV_STATE_DISABLED);
+    lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, LV_STATE_DISABLED);
+    lv_obj_set_style_border_color(chip, lv_color_hex(SHELF_COL_OUTLINE_SUBTLE), LV_STATE_DISABLED);
+    lv_obj_set_style_border_width(chip, 1, LV_STATE_DISABLED);
     if (cb) lv_obj_add_event_cb(chip, cb, LV_EVENT_SHORT_CLICKED, user_data);
 
     lv_obj_t * lbl = shelf_ui_label(chip, text, SHELF_FONT_BODY,
                                     selected ? SHELF_COL_ON_PRIMARY_CONTAINER : SHELF_COL_ON_SURFACE);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(SHELF_COL_ON_SURFACE_MUTED), LV_STATE_DISABLED);
     lv_obj_center(lbl);
     return chip;
 }
@@ -510,6 +516,64 @@ void shelf_ui_chip_set_selected(lv_obj_t * chip, bool selected)
             lv_obj_set_style_text_color(ch, lv_color_hex(col), 0);
         }
     }
+}
+
+static void apply_disabled_recursive(lv_obj_t * obj, bool disabled)
+{
+    if (!obj) return;
+    if (disabled) lv_obj_add_state(obj, LV_STATE_DISABLED);
+    else lv_obj_remove_state(obj, LV_STATE_DISABLED);
+
+    if (lv_obj_check_type(obj, &lv_slider_class)) {
+        if (disabled) {
+            bool is_vert = lv_obj_get_height(obj) > lv_obj_get_width(obj);
+            bool has_knob = lv_obj_get_style_bg_opa(obj, LV_PART_KNOB) != LV_OPA_TRANSP;
+            lv_obj_set_style_bg_color(obj, lv_color_hex(SHELF_COL_SURFACE_CONTAINER),
+                                      LV_PART_MAIN | LV_STATE_DISABLED);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(SHELF_COL_OUTLINE),
+                                      LV_PART_INDICATOR | LV_STATE_DISABLED);
+            if (has_knob) {
+                lv_obj_set_style_bg_color(obj,
+                                          lv_color_hex(is_vert ? SHELF_COL_OUTLINE : SHELF_COL_SURFACE_LOW),
+                                          LV_PART_KNOB | LV_STATE_DISABLED);
+                lv_obj_set_style_border_color(obj,
+                                              lv_color_hex(is_vert ? SHELF_COL_SURFACE_CARD : SHELF_COL_OUTLINE),
+                                              LV_PART_KNOB | LV_STATE_DISABLED);
+            }
+            lv_obj_set_style_opa(obj, 155, LV_PART_MAIN | LV_STATE_DISABLED);
+        }
+    } else if (lv_obj_check_type(obj, &lv_label_class)) {
+        if (disabled) {
+            lv_obj_set_style_text_color(obj, lv_color_hex(SHELF_COL_ON_SURFACE_MUTED),
+                                        LV_STATE_DISABLED);
+            lv_obj_set_style_text_opa(obj, 165, LV_STATE_DISABLED);
+        }
+    } else if (lv_obj_check_type(obj, &lv_image_class)) {
+        if (disabled) {
+            lv_obj_set_style_image_opa(obj, 130, LV_STATE_DISABLED);
+        }
+    } else {
+        if (disabled) {
+            lv_obj_set_style_opa(obj, 155, LV_STATE_DISABLED);
+        }
+    }
+
+    uint32_t n = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < n; i++) {
+        apply_disabled_recursive(lv_obj_get_child(obj, (int32_t) i), disabled);
+    }
+}
+
+void shelf_ui_set_disabled(lv_obj_t * obj, bool disabled)
+{
+    apply_disabled_recursive(obj, disabled);
+}
+
+int32_t shelf_ui_slider_snap_zero(int32_t v, int32_t threshold)
+{
+    if (threshold < 0) threshold = -threshold;
+    if (v >= -threshold && v <= threshold) return 0;
+    return v;
 }
 
 lv_obj_t * shelf_ui_slider(lv_obj_t * parent, int x, int y, int w, int h,
@@ -542,8 +606,12 @@ lv_obj_t * shelf_ui_slider(lv_obj_t * parent, int x, int y, int w, int h,
 
         lv_obj_set_style_bg_opa(s, LV_OPA_TRANSP, LV_PART_KNOB);
         lv_obj_set_style_pad_all(s, 0, LV_PART_KNOB);
+
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_OUTLINE),
+                                  LV_PART_INDICATOR | LV_STATE_DISABLED);
+        lv_obj_set_style_bg_opa(s, LV_OPA_TRANSP, LV_PART_KNOB | LV_STATE_DISABLED);
     } else if (kind == SHELF_SLIDER_VERTICAL_EQ) {
-        /* 6px precision vertical studio rail + 22x12 porcelain fader cap */
+        /* 6px precision vertical studio rail + symmetrical bipolar fill + 24x12 solid cap */
         int track_w = 6;
         int sx = x + (w - track_w) / 2;
         lv_obj_set_pos(s, sx, y);
@@ -558,15 +626,25 @@ lv_obj_t * shelf_ui_slider(lv_obj_t * parent, int x, int y, int w, int h,
         lv_obj_set_style_bg_opa(s, LV_OPA_COVER, LV_PART_INDICATOR);
         lv_obj_set_style_radius(s, 3, LV_PART_INDICATOR);
 
-        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_SURFACE_CARD), LV_PART_KNOB);
+        /* Crisp solid terracotta cap (6 + 9 + 9 = 24px wide, 6 + 3 + 3 = 12px tall) */
+        lv_obj_set_style_bg_color(s, lv_color_hex(acc), LV_PART_KNOB);
         lv_obj_set_style_bg_opa(s, LV_OPA_COVER, LV_PART_KNOB);
-        lv_obj_set_style_border_width(s, 2, LV_PART_KNOB);
-        lv_obj_set_style_border_color(s, lv_color_hex(acc), LV_PART_KNOB);
-        lv_obj_set_style_radius(s, 4, LV_PART_KNOB);
-        lv_obj_set_style_pad_left(s, 8, LV_PART_KNOB);
-        lv_obj_set_style_pad_right(s, 8, LV_PART_KNOB);
+        lv_obj_set_style_border_width(s, 1, LV_PART_KNOB);
+        lv_obj_set_style_border_color(s, lv_color_hex(SHELF_COL_SURFACE_CARD), LV_PART_KNOB);
+        lv_obj_set_style_radius(s, 6, LV_PART_KNOB);
+        lv_obj_set_style_pad_left(s, 9, LV_PART_KNOB);
+        lv_obj_set_style_pad_right(s, 9, LV_PART_KNOB);
         lv_obj_set_style_pad_top(s, 3, LV_PART_KNOB);
         lv_obj_set_style_pad_bottom(s, 3, LV_PART_KNOB);
+
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_SURFACE_CONTAINER),
+                                  LV_PART_MAIN | LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_OUTLINE),
+                                  LV_PART_INDICATOR | LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_OUTLINE),
+                                  LV_PART_KNOB | LV_STATE_DISABLED);
+        lv_obj_set_style_border_color(s, lv_color_hex(SHELF_COL_SURFACE_CARD),
+                                      LV_PART_KNOB | LV_STATE_DISABLED);
     } else {
         /* SHELF_SLIDER_PRECISION / SHELF_SLIDER_BIPOLAR: 8px track + 24px ringed thumb */
         int track_h = 8;
@@ -589,11 +667,41 @@ lv_obj_t * shelf_ui_slider(lv_obj_t * parent, int x, int y, int w, int h,
         lv_obj_set_style_border_color(s, lv_color_hex(acc), LV_PART_KNOB);
         lv_obj_set_style_radius(s, SHELF_RAD_PILL, LV_PART_KNOB);
         lv_obj_set_style_pad_all(s, 8, LV_PART_KNOB);
+
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_SURFACE_CONTAINER),
+                                  LV_PART_MAIN | LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_OUTLINE),
+                                  LV_PART_INDICATOR | LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s, lv_color_hex(SHELF_COL_SURFACE_LOW),
+                                  LV_PART_KNOB | LV_STATE_DISABLED);
+        lv_obj_set_style_border_color(s, lv_color_hex(SHELF_COL_OUTLINE),
+                                      LV_PART_KNOB | LV_STATE_DISABLED);
     }
 
     lv_slider_set_value(s, value, LV_ANIM_OFF);
     if (on_change) lv_obj_add_event_cb(s, on_change, LV_EVENT_VALUE_CHANGED, user_data);
     return s;
+}
+
+static void search_ta_sync_clear_cb(lv_event_t * e)
+{
+    lv_obj_t * ta = lv_event_get_target_obj(e);
+    lv_obj_t * clr = (lv_obj_t *) lv_event_get_user_data(e);
+    if (!ta || !clr || !lv_obj_is_valid(clr)) return;
+    const char * txt = lv_textarea_get_text(ta);
+    if (txt && txt[0]) {
+        lv_obj_remove_flag(clr, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(clr);
+    } else {
+        lv_obj_add_flag(clr, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void search_clear_click_cb(lv_event_t * e)
+{
+    lv_obj_t * ta = (lv_obj_t *) lv_event_get_user_data(e);
+    if (!ta || !lv_obj_is_valid(ta)) return;
+    lv_textarea_set_text(ta, "");
 }
 
 lv_obj_t * shelf_ui_search_bar(lv_obj_t * parent, int y, const char * placeholder,
@@ -613,15 +721,32 @@ lv_obj_t * shelf_ui_search_bar(lv_obj_t * parent, int y, const char * placeholde
                                 LV_PART_TEXTAREA_PLACEHOLDER);
     lv_obj_set_style_border_color(ta, lv_color_hex(SHELF_COL_PRIMARY), LV_PART_CURSOR);
     lv_obj_set_style_pad_left(ta, 48, 0);
-    lv_obj_set_style_pad_right(ta, 18, 0);
+    lv_obj_set_style_pad_right(ta, 50, 0);
     lv_obj_set_style_pad_ver(ta, 14, 0);
     lv_obj_set_pos(ta, SHELF_MARGIN_X, y);
     lv_obj_set_size(ta, SHELF_CONTENT_W, 52);
     lv_obj_clear_flag(ta, LV_OBJ_FLAG_GESTURE_BUBBLE);
     shelf_ime_attach(ta);
-    if (on_change) lv_obj_add_event_cb(ta, on_change, LV_EVENT_VALUE_CHANGED, NULL);
 
     shelf_ui_icon(parent, "search", SHELF_MARGIN_X + 16, y + 15, 22, SHELF_COL_ON_SURFACE_MUTED);
+
+    /* Right-aligned 36x36 clear button with 44x44 hit pad (ext_click_area = 4) */
+    lv_obj_t * clr = shelf_ui_box(parent, SHELF_MARGIN_X + SHELF_CONTENT_W - 44, y + 8, 36, 36);
+    lv_obj_add_flag(clr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(clr, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_ext_click_area(clr, 4);
+    lv_obj_set_style_bg_color(clr, lv_color_hex(SHELF_COL_SURFACE_HIGH), 0);
+    lv_obj_set_style_bg_opa(clr, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(clr, 18, 0);
+    lv_obj_add_style(clr, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(clr, search_clear_click_cb, LV_EVENT_SHORT_CLICKED, ta);
+    lv_obj_t * clr_ic = shelf_ui_icon(clr, "close", 0, 0, 18, SHELF_COL_ON_SURFACE_VARIANT);
+    lv_obj_center(clr_ic);
+    lv_obj_add_flag(clr, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_add_event_cb(ta, search_ta_sync_clear_cb, LV_EVENT_VALUE_CHANGED, clr);
+    if (on_change) lv_obj_add_event_cb(ta, on_change, LV_EVENT_VALUE_CHANGED, NULL);
+
     return ta;
 }
 

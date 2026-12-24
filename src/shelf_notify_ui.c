@@ -13,17 +13,17 @@
 #include <unistd.h>
 
 #define NOTIF_MAX       SHELF_NOTIFY_MAX
-#define BELL_X          384
+#define BELL_X          362
 #define BELL_Y          0
 #define BELL_SIZE       44
-/* Stop before the status-bar WiFi/Bluetooth button (x=214..284) so the
+/* Stop before the status-bar WiFi/Bluetooth button (x=196..260) so the
  * home control-center entry keeps its full touch height. */
-#define HOTZONE_W       200
+#define HOTZONE_W       192
 
 #define BANNER_X        16
-#define BANNER_Y        46
+#define BANNER_Y        44
 #define BANNER_W        (SHELF_W - 32)
-#define BANNER_H        88
+#define BANNER_H        74
 #define BANNER_HIDE_Y   (-BANNER_H - 16)
 
 #define ROW_H           96
@@ -139,7 +139,7 @@ static void update_badge(void)
             else snprintf(buf, sizeof(buf), "%d", unread);
             lv_label_set_text(g_badge_label, buf);
             lv_obj_set_width(g_badge, unread > 9 ? 24 : 18);
-            lv_obj_set_x(g_badge, unread > 9 ? 19 : 23);
+            lv_obj_set_pos(g_badge, unread > 9 ? 17 : 21, 6);
             lv_obj_clear_flag(g_badge, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(g_badge, LV_OBJ_FLAG_HIDDEN);
@@ -213,12 +213,40 @@ static void show_banner(int index)
             lv_obj_clear_flag(g_banner_fallback, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (g_banner_app)
-        lv_label_set_text(g_banner_app, app ? app->name : n->app_id);
-    if (g_banner_title)
-        lv_label_set_text(g_banner_title, n->title[0] ? n->title : n->app_id);
-    if (g_banner_body)
-        lv_label_set_text(g_banner_body, n->body);
+    const char * app_name = (app && app->name[0]) ? app->name : n->app_id;
+    const char * title_txt = n->title[0] ? n->title : app_name;
+    bool dup_app = strcmp(title_txt, app_name) == 0;
+
+    if (dup_app) {
+        if (g_banner_dot) lv_obj_add_flag(g_banner_dot, LV_OBJ_FLAG_HIDDEN);
+        if (g_banner_app) lv_obj_add_flag(g_banner_app, LV_OBJ_FLAG_HIDDEN);
+        if (g_banner_title) {
+            lv_label_set_text(g_banner_title, title_txt);
+            lv_obj_set_pos(g_banner_title, 68, 13);
+            lv_obj_set_size(g_banner_title, BANNER_W - 84, 24);
+        }
+        if (g_banner_body) {
+            lv_label_set_text(g_banner_body, n->body);
+            lv_obj_set_pos(g_banner_body, 68, 41);
+            lv_obj_set_size(g_banner_body, BANNER_W - 84, 22);
+        }
+    } else {
+        if (g_banner_dot) lv_obj_clear_flag(g_banner_dot, LV_OBJ_FLAG_HIDDEN);
+        if (g_banner_app) {
+            lv_label_set_text(g_banner_app, app_name);
+            lv_obj_clear_flag(g_banner_app, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (g_banner_title) {
+            lv_label_set_text(g_banner_title, title_txt);
+            lv_obj_set_pos(g_banner_title, 68, 25);
+            lv_obj_set_size(g_banner_title, BANNER_W - 84, 22);
+        }
+        if (g_banner_body) {
+            lv_label_set_text(g_banner_body, n->body);
+            lv_obj_set_pos(g_banner_body, 68, 48);
+            lv_obj_set_size(g_banner_body, BANNER_W - 84, 20);
+        }
+    }
 
     bool already_shown = g_banner_visible;
     g_banner_visible = true;
@@ -272,9 +300,15 @@ static void build_notification_rows(lv_obj_t * list)
         struct tm tm;
         if (localtime_r(&t, &tm))
             strftime(tbuf, sizeof(tbuf), "%H:%M", &tm);
-        snprintf(meta, sizeof(meta), "%s%s%s",
-                 app ? app->name : n->app_id,
-                 tbuf[0] ? "  ·  " : "", tbuf);
+        const char * app_name = (app && app->name[0]) ? app->name : n->app_id;
+        const char * title_txt = n->title[0] ? n->title : app_name;
+        if (strcmp(title_txt, app_name) == 0) {
+            snprintf(meta, sizeof(meta), "%s", tbuf[0] ? tbuf : "通知");
+        } else {
+            snprintf(meta, sizeof(meta), "%s%s%s",
+                     app_name,
+                     tbuf[0] ? "  ·  " : "", tbuf);
+        }
 
         lv_obj_t * m = shelf_ui_label(row, meta, SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
         lv_obj_set_pos(m, 76, 12);
@@ -282,7 +316,7 @@ static void build_notification_rows(lv_obj_t * list)
         lv_label_set_long_mode(m, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_clear_flag(m, LV_OBJ_FLAG_CLICKABLE);
 
-        lv_obj_t * title = shelf_ui_label(row, n->title[0] ? n->title : n->app_id,
+        lv_obj_t * title = shelf_ui_label(row, title_txt,
                                           SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
         lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_pos(title, 76, 30);
@@ -367,7 +401,7 @@ static void create_bell(void)
 
     g_bell_img = shelf_ui_icon(g_bell, "notifications", 10, 10, 24, SHELF_COL_ON_SURFACE_VARIANT);
 
-    g_badge = shelf_ui_box(g_bell, 23, 3, 18, 18);
+    g_badge = shelf_ui_box(g_bell, 21, 6, 18, 18);
     lv_obj_set_style_bg_color(g_badge, lv_color_hex(SHELF_COL_PRIMARY), 0);
     lv_obj_set_style_bg_opa(g_badge, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(g_badge, SHELF_RAD_PILL, 0);
@@ -411,45 +445,45 @@ static void create_banner(void)
     lv_obj_add_event_cb(g_banner, banner_gesture_cb, LV_EVENT_GESTURE, NULL);
 
     g_banner_icon = lv_image_create(g_banner);
-    lv_obj_set_pos(g_banner_icon, 16, 20);
-    lv_obj_set_size(g_banner_icon, 48, 48);
+    lv_obj_set_pos(g_banner_icon, 14, 16);
+    lv_obj_set_size(g_banner_icon, 42, 42);
     lv_image_set_inner_align(g_banner_icon, LV_IMAGE_ALIGN_CONTAIN);
-    lv_obj_set_style_radius(g_banner_icon, 12, 0);
+    lv_obj_set_style_radius(g_banner_icon, 10, 0);
     lv_obj_set_style_clip_corner(g_banner_icon, true, 0);
     lv_obj_clear_flag(g_banner_icon, LV_OBJ_FLAG_CLICKABLE);
 
-    g_banner_fallback = shelf_ui_box(g_banner, 16, 20, 48, 48);
+    g_banner_fallback = shelf_ui_box(g_banner, 14, 16, 42, 42);
     lv_obj_set_style_bg_color(g_banner_fallback, lv_color_hex(SHELF_COL_PRIMARY_CONTAINER), 0);
     lv_obj_set_style_bg_opa(g_banner_fallback, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(g_banner_fallback, 12, 0);
+    lv_obj_set_style_radius(g_banner_fallback, 10, 0);
     lv_obj_clear_flag(g_banner_fallback, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_banner_fallback, LV_OBJ_FLAG_HIDDEN);
     g_banner_fallback_lbl = shelf_ui_label(g_banner_fallback, "", SHELF_FONT_BODY_LG,
                                            SHELF_COL_PRIMARY);
     lv_obj_center(g_banner_fallback_lbl);
 
-    g_banner_dot = shelf_ui_box(g_banner, 76, 17, 6, 6);
+    g_banner_dot = shelf_ui_box(g_banner, 68, 14, 6, 6);
     lv_obj_set_style_bg_color(g_banner_dot, lv_color_hex(SHELF_COL_PRIMARY), 0);
     lv_obj_set_style_bg_opa(g_banner_dot, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(g_banner_dot, 3, 0);
     lv_obj_clear_flag(g_banner_dot, LV_OBJ_FLAG_CLICKABLE);
 
     g_banner_app = shelf_ui_label(g_banner, "", SHELF_FONT_CAPTION, SHELF_COL_ON_SURFACE_MUTED);
-    lv_obj_set_pos(g_banner_app, 88, 12);
-    lv_obj_set_width(g_banner_app, BANNER_W - 104);
+    lv_obj_set_pos(g_banner_app, 80, 9);
+    lv_obj_set_width(g_banner_app, BANNER_W - 96);
     lv_label_set_long_mode(g_banner_app, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_clear_flag(g_banner_app, LV_OBJ_FLAG_CLICKABLE);
 
     g_banner_title = shelf_ui_label(g_banner, "", SHELF_FONT_BODY_LG, SHELF_COL_ON_SURFACE);
     lv_label_set_long_mode(g_banner_title, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(g_banner_title, 76, 30);
-    lv_obj_set_size(g_banner_title, BANNER_W - 92, 24);
+    lv_obj_set_pos(g_banner_title, 68, 25);
+    lv_obj_set_size(g_banner_title, BANNER_W - 84, 22);
     lv_obj_clear_flag(g_banner_title, LV_OBJ_FLAG_CLICKABLE);
 
     g_banner_body = shelf_ui_label(g_banner, "", SHELF_FONT_BODY, SHELF_COL_ON_SURFACE_VARIANT);
     lv_label_set_long_mode(g_banner_body, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(g_banner_body, 76, 56);
-    lv_obj_set_size(g_banner_body, BANNER_W - 92, 22);
+    lv_obj_set_pos(g_banner_body, 68, 48);
+    lv_obj_set_size(g_banner_body, BANNER_W - 84, 20);
     lv_obj_clear_flag(g_banner_body, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_add_flag(g_banner, LV_OBJ_FLAG_HIDDEN);

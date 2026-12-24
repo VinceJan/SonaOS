@@ -1,6 +1,7 @@
 #include "shelf_lockscreen.h"
 #include "shelf_ui_kit.h"
 #include "shelf_audio.h"
+#include "shelf_keys.h"
 #include "shelf.h"
 
 #include <stdio.h>
@@ -11,20 +12,32 @@
 #define LS_TEXT_ALABASTER  0xF5F3EE
 #define LS_DISMISS_MS      220
 #define LS_DISMISS_SHIFT_Y (-160)
+#define LS_HINT_BASE_Y     678
+#define LS_UNLOCK_DRAG_PX  60
+#define LS_PROG_W          396
+#define LS_HOLD_BG         0x342310
+#define LS_HOLD_BG_PRESSED 0x4A3217
+#define LS_HOLD_BORDER     0xC98229
+#define LS_HOLD_FG         0xF4B35B
 
 static lv_obj_t * g_ls_root;
 static lv_obj_t * g_ls_time;
 static lv_obj_t * g_ls_date;
 static lv_obj_t * g_ls_batt;
+static lv_obj_t * g_ls_hold_badge;
 static lv_obj_t * g_ls_music_card;
 static lv_obj_t * g_ls_music_dot;
 static lv_obj_t * g_ls_music_meta;
 static lv_obj_t * g_ls_music_title;
+static lv_obj_t * g_ls_music_prog_fill;
+static lv_obj_t * g_ls_music_play_icon;
 static lv_obj_t * g_ls_hint;
 
 static lv_style_t s_ls_chip_style;
 static lv_style_t s_ls_hint_style;
 static lv_style_t s_ls_accent_style;
+static lv_style_t s_ls_hold_style;
+static lv_style_t s_ls_hold_pressed_style;
 static bool s_ls_styles_inited;
 
 static bool g_ls_locked;
@@ -37,10 +50,14 @@ static char g_ls_last_time[16];
 static char g_ls_last_date[64];
 static char g_ls_last_batt[48];
 static uint32_t g_ls_last_batt_col;
+static int g_ls_last_hold = -1;
 static int g_ls_last_music_vis = -1;
 static int g_ls_last_music_playing = -1;
+static int g_ls_last_prog_w = -1;
 static char g_ls_last_music_meta[192];
 static char g_ls_last_music_title[256];
+static bool g_ls_drag_active;
+static int32_t g_ls_drag_start_y;
 
 static void init_ls_styles(void)
 {
@@ -69,6 +86,19 @@ static void init_ls_styles(void)
     lv_style_set_bg_color(&s_ls_accent_style, lv_color_hex(SHELF_COL_PRIMARY));
     lv_style_set_bg_opa(&s_ls_accent_style, LV_OPA_COVER);
     lv_style_set_radius(&s_ls_accent_style, SHELF_RAD_PILL);
+
+    lv_style_init(&s_ls_hold_style);
+    lv_style_set_bg_color(&s_ls_hold_style, lv_color_hex(LS_HOLD_BG));
+    lv_style_set_bg_opa(&s_ls_hold_style, LV_OPA_COVER);
+    lv_style_set_radius(&s_ls_hold_style, SHELF_RAD_PILL);
+    lv_style_set_border_width(&s_ls_hold_style, 1);
+    lv_style_set_border_color(&s_ls_hold_style, lv_color_hex(LS_HOLD_BORDER));
+    lv_style_set_border_opa(&s_ls_hold_style, LV_OPA_COVER);
+    lv_style_set_shadow_width(&s_ls_hold_style, 0);
+
+    lv_style_init(&s_ls_hold_pressed_style);
+    lv_style_set_bg_color(&s_ls_hold_pressed_style, lv_color_hex(LS_HOLD_BG_PRESSED));
+    lv_style_set_bg_opa(&s_ls_hold_pressed_style, LV_OPA_COVER);
 
     s_ls_styles_inited = true;
 }
@@ -164,6 +194,15 @@ static void update_labels(void)
         }
     }
 
+    if (g_ls_hold_badge) {
+        int hold = shelf_keys_is_hold() ? 1 : 0;
+        if (hold != g_ls_last_hold) {
+            g_ls_last_hold = hold;
+            if (hold) lv_obj_remove_flag(g_ls_hold_badge, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(g_ls_hold_badge, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     if (g_ls_music_card) {
         shelf_audio_state_t st;
         memset(&st, 0, sizeof(st));
@@ -192,6 +231,25 @@ static void update_labels(void)
             if (g_ls_music_dot && playing != g_ls_last_music_playing) {
                 lv_obj_set_style_bg_color(g_ls_music_dot,
                     lv_color_hex(playing ? SHELF_COL_PRIMARY : SHELF_DARK_ON_MUTED), 0);
+            }
+            if (g_ls_music_play_icon && playing != g_ls_last_music_playing) {
+                shelf_icon_set(g_ls_music_play_icon, playing ? "pause_fill" : "play_arrow_fill");
+                lv_obj_set_style_image_recolor(g_ls_music_play_icon,
+                    lv_color_hex(SHELF_COL_ON_PRIMARY), 0);
+                lv_obj_set_style_image_recolor_opa(g_ls_music_play_icon, LV_OPA_COVER, 0);
+            }
+            if (g_ls_music_prog_fill) {
+                int pw = 0;
+                if (st.duration_ms > 0) {
+                    uint64_t pos = st.position_ms > st.duration_ms ? st.duration_ms : st.position_ms;
+                    pw = (int) ((pos * (uint64_t) LS_PROG_W) / st.duration_ms);
+                    if (pos > 0 && pw < 4) pw = 4;
+                    if (pw > LS_PROG_W) pw = LS_PROG_W;
+                }
+                if (pw != g_ls_last_prog_w) {
+                    g_ls_last_prog_w = pw;
+                    lv_obj_set_width(g_ls_music_prog_fill, pw);
+                }
             }
             g_ls_last_music_playing = playing;
             if (g_ls_last_music_vis != 1) {
@@ -229,9 +287,11 @@ static void unlock_anim_done(lv_anim_t * a)
 static void show_immediate(bool show)
 {
     if (!g_ls_root) return;
+    g_ls_drag_active = false;
     lv_anim_delete(g_ls_root, NULL);
     lv_obj_set_y(g_ls_root, 0);
     lv_obj_set_style_opa(g_ls_root, LV_OPA_COVER, 0);
+    if (g_ls_hint) lv_obj_set_y(g_ls_hint, LS_HINT_BASE_Y);
     if (show) {
         lv_obj_remove_flag(g_ls_root, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(g_ls_root);
@@ -246,17 +306,13 @@ static void show_immediate(bool show)
 static void begin_unlock(void)
 {
     if (!g_ls_inited || !g_ls_visible) return;
+    g_ls_drag_active = false;
     g_ls_locked = false;
     if (!g_ls_root) return;
+    if (g_ls_hint) lv_obj_set_y(g_ls_hint, LS_HINT_BASE_Y);
     lv_anim_delete(g_ls_root, NULL);
     shelf_anim_move_y(g_ls_root, LS_DISMISS_SHIFT_Y, LS_DISMISS_MS, NULL);
     shelf_anim_opa(g_ls_root, LV_OPA_COVER, LV_OPA_TRANSP, LS_DISMISS_MS, unlock_anim_done);
-}
-
-static void unlock_clicked_cb(lv_event_t * e)
-{
-    lv_event_stop_bubbling(e);
-    begin_unlock();
 }
 
 static void lock_gesture_cb(lv_event_t * e)
@@ -265,6 +321,56 @@ static void lock_gesture_cb(lv_event_t * e)
     if (!indev) return;
     if (lv_indev_get_gesture_dir(indev) == LV_DIR_TOP)
         begin_unlock();
+}
+
+static void lock_swipe_drag_cb(lv_event_t * e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t * indev = lv_indev_active();
+    lv_point_t pt = {0, 0};
+    if (indev) lv_indev_get_point(indev, &pt);
+
+    if (code == LV_EVENT_PRESSED) {
+        g_ls_drag_active = true;
+        g_ls_drag_start_y = pt.y;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (!g_ls_drag_active || !indev) return;
+        int32_t dy = g_ls_drag_start_y - pt.y;
+        if (dy >= LS_UNLOCK_DRAG_PX) {
+            begin_unlock();
+            return;
+        }
+        if (g_ls_hint) {
+            int32_t shift = dy > 0 ? (dy / 3) : 0;
+            if (shift > 22) shift = 22;
+            lv_obj_set_y(g_ls_hint, LS_HINT_BASE_Y - shift);
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (!g_ls_drag_active) return;
+        g_ls_drag_active = false;
+        if (code == LV_EVENT_RELEASED && indev &&
+            (g_ls_drag_start_y - pt.y) >= LS_UNLOCK_DRAG_PX) {
+            begin_unlock();
+        } else if (g_ls_hint) {
+            lv_obj_set_y(g_ls_hint, LS_HINT_BASE_Y);
+        }
+    }
+}
+
+static void hold_badge_clicked_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!shelf_keys_is_hold()) return;
+    shelf_keys_set_hold(false);
+    update_labels();
+    shelf_ui_show_toast("按键锁定已解除");
+}
+
+static void ls_transport_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    const char * cmd = (const char *) lv_event_get_user_data(e);
+    if (cmd) shelf_audio_command("%s", cmd);
 }
 
 static void lock_backdrop_cb(lv_event_t * e)
@@ -278,6 +384,9 @@ void shelf_lockscreen_init(void)
     g_ls_inited = true;
     g_ls_locked = false;
     g_ls_visible = false;
+    g_ls_last_hold = -1;
+    g_ls_last_prog_w = -1;
+    g_ls_drag_active = false;
     load_cfg();
     init_ls_styles();
 
@@ -287,6 +396,10 @@ void shelf_lockscreen_init(void)
     lv_obj_add_flag(g_ls_root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_ls_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(g_ls_root, lock_gesture_cb, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(g_ls_root, lock_swipe_drag_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_ls_root, lock_swipe_drag_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_ls_root, lock_swipe_drag_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_ls_root, lock_swipe_drag_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(g_ls_root, lock_backdrop_cb, LV_EVENT_SHORT_CLICKED, NULL);
 
     /* Top status pill (left) + battery readout (right). */
@@ -322,42 +435,88 @@ void shelf_lockscreen_init(void)
     lv_obj_set_pos(g_ls_date, 0, 286);
     lv_obj_set_size(g_ls_date, SHELF_W, 28);
 
-    /* Live playback pill card (visible while music is playing or paused). */
-    g_ls_music_card = shelf_ui_box(g_ls_root, 28, 456, SHELF_W - 56, 84);
-    lv_obj_add_style(g_ls_music_card, &g_shelf_styles.card_dark, 0);
-    lv_obj_clear_flag(g_ls_music_card, LV_OBJ_FLAG_CLICKABLE);
+    /* Subtle amber Pocket HOLD badge (tappable to unlock HOLD). */
+    g_ls_hold_badge = shelf_ui_box(g_ls_root, (SHELF_W - 196) / 2, 334, 196, 36);
+    lv_obj_add_style(g_ls_hold_badge, &s_ls_hold_style, 0);
+    lv_obj_add_style(g_ls_hold_badge, &s_ls_hold_pressed_style, LV_STATE_PRESSED);
+    lv_obj_add_flag(g_ls_hold_badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(g_ls_hold_badge, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(g_ls_hold_badge, hold_badge_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_set_flex_flow(g_ls_hold_badge, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(g_ls_hold_badge, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(g_ls_hold_badge, 6, 0);
+    shelf_ui_icon(g_ls_hold_badge, "lock", 0, 0, 16, LS_HOLD_FG);
+    shelf_ui_label(g_ls_hold_badge, "HOLD · 按键已锁定", SHELF_FONT_CAPTION, LS_HOLD_FG);
+    lv_obj_add_flag(g_ls_hold_badge, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t * icon_ring = shelf_ui_box(g_ls_music_card, 18, 20, 44, 44);
+    /* Interactive typography-only playback card (zero extra cover decode). */
+    g_ls_music_card = shelf_ui_box(g_ls_root, 24, 418, SHELF_W - 48, 176);
+    lv_obj_add_style(g_ls_music_card, &g_shelf_styles.card_dark, 0);
+    lv_obj_add_flag(g_ls_music_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(g_ls_music_card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(g_ls_music_card, lock_backdrop_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t * icon_ring = shelf_ui_box(g_ls_music_card, 18, 18, 44, 44);
     lv_obj_set_style_bg_color(icon_ring, lv_color_hex(SHELF_DARK_SURFACE), 0);
     lv_obj_set_style_bg_opa(icon_ring, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(icon_ring, 22, 0);
     lv_obj_clear_flag(icon_ring, LV_OBJ_FLAG_CLICKABLE);
     shelf_ui_icon(icon_ring, "music_note", 11, 11, 22, SHELF_DARK_PRIMARY);
 
-    g_ls_music_dot = shelf_ui_box(g_ls_music_card, 76, 22, 7, 7);
+    g_ls_music_dot = shelf_ui_box(g_ls_music_card, 76, 23, 7, 7);
     lv_obj_add_style(g_ls_music_dot, &s_ls_accent_style, 0);
     lv_obj_clear_flag(g_ls_music_dot, LV_OBJ_FLAG_CLICKABLE);
 
     g_ls_music_meta = shelf_ui_label(g_ls_music_card, "", SHELF_FONT_CAPTION, SHELF_DARK_PRIMARY);
-    lv_obj_set_pos(g_ls_music_meta, 90, 17);
-    lv_obj_set_width(g_ls_music_meta, SHELF_W - 56 - 108);
+    lv_obj_set_pos(g_ls_music_meta, 90, 18);
+    lv_obj_set_width(g_ls_music_meta, SHELF_W - 48 - 108);
     lv_label_set_long_mode(g_ls_music_meta, LV_LABEL_LONG_DOT);
 
     g_ls_music_title = shelf_ui_label(g_ls_music_card, "", SHELF_FONT_BODY_LG, LS_TEXT_ALABASTER);
-    lv_obj_set_pos(g_ls_music_title, 76, 40);
-    lv_obj_set_width(g_ls_music_title, SHELF_W - 56 - 94);
+    lv_obj_set_pos(g_ls_music_title, 76, 41);
+    lv_obj_set_width(g_ls_music_title, SHELF_W - 48 - 94);
     lv_label_set_long_mode(g_ls_music_title, LV_LABEL_LONG_DOT);
+
+    /* Clean 3px Terracotta progress line. */
+    lv_obj_t * prog_track = shelf_ui_box(g_ls_music_card, 18, 84, LS_PROG_W, 3);
+    lv_obj_set_style_bg_color(prog_track, lv_color_hex(SHELF_DARK_SURFACE_HIGH), 0);
+    lv_obj_set_style_bg_opa(prog_track, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(prog_track, 2, 0);
+    lv_obj_clear_flag(prog_track, LV_OBJ_FLAG_CLICKABLE);
+
+    g_ls_music_prog_fill = shelf_ui_box(prog_track, 0, 0, 0, 3);
+    lv_obj_set_style_bg_color(g_ls_music_prog_fill, lv_color_hex(SHELF_DARK_PRIMARY), 0);
+    lv_obj_set_style_bg_opa(g_ls_music_prog_fill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_ls_music_prog_fill, 2, 0);
+    lv_obj_clear_flag(g_ls_music_prog_fill, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 3 crisp 48x48 transport buttons: Prev / Play-Pause / Next. */
+    shelf_ui_button(g_ls_music_card, 108, 106, 48, 48,
+                    SHELF_BTN_ICON_DARK, "skip_previous_fill", NULL,
+                    ls_transport_cb, (void *) "prev");
+
+    lv_obj_t * play_btn = shelf_ui_button(g_ls_music_card, 192, 106, 48, 48,
+                                          SHELF_BTN_FILLED, "play_arrow_fill", NULL,
+                                          ls_transport_cb, (void *) "toggle");
+    g_ls_music_play_icon = lv_obj_get_child_count(play_btn) > 0 ? lv_obj_get_child(play_btn, 0) : NULL;
+
+    shelf_ui_button(g_ls_music_card, 276, 106, 48, 48,
+                    SHELF_BTN_ICON_DARK, "skip_next_fill", NULL,
+                    ls_transport_cb, (void *) "next");
 
     lv_obj_add_flag(g_ls_music_card, LV_OBJ_FLAG_HIDDEN);
 
-    /* Swipe-up unlock pill with arrow_upward chevron + hint text. */
-    g_ls_hint = shelf_ui_box(g_ls_root, (SHELF_W - 224) / 2, 678, 224, 52);
+    /* Swipe-up unlock pill (requires real upward swipe >= 60px; never single-tap). */
+    g_ls_hint = shelf_ui_box(g_ls_root, (SHELF_W - 224) / 2, LS_HINT_BASE_Y, 224, 52);
     lv_obj_add_style(g_ls_hint, &s_ls_hint_style, 0);
     lv_obj_add_style(g_ls_hint, &g_shelf_styles.pressed_dark, LV_STATE_PRESSED);
     lv_obj_add_flag(g_ls_hint, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(g_ls_hint, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_event_cb(g_ls_hint, unlock_clicked_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(g_ls_hint, lock_gesture_cb, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(g_ls_hint, lock_swipe_drag_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_ls_hint, lock_swipe_drag_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_ls_hint, lock_swipe_drag_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_ls_hint, lock_swipe_drag_cb, LV_EVENT_PRESS_LOST, NULL);
 
     lv_obj_set_flex_flow(g_ls_hint, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(g_ls_hint, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);

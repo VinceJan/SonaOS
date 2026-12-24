@@ -58,12 +58,16 @@ static lv_obj_t * g_peq_band_dots[SHELF_PEQ_BANDS];
 static lv_obj_t * g_peq_band_title;
 static lv_obj_t * g_peq_type_chips[3];
 static lv_obj_t * g_peq_freq_slider;
+static lv_obj_t * g_peq_freq_pill;
 static lv_obj_t * g_peq_freq_value;
 static lv_obj_t * g_peq_gain_slider;
+static lv_obj_t * g_peq_gain_pill;
 static lv_obj_t * g_peq_gain_value;
 static lv_obj_t * g_peq_q_slider;
+static lv_obj_t * g_peq_q_pill;
 static lv_obj_t * g_peq_q_value;
 static lv_obj_t * g_peq_preamp_slider;
+static lv_obj_t * g_peq_preamp_pill;
 static lv_obj_t * g_peq_preamp_value;
 static int g_peq_sel;
 
@@ -95,14 +99,23 @@ static void load_cfg(void)
 }
 
 static lv_obj_t * make_value_pill(lv_obj_t * parent, int x, int y, int w, int h,
-                                  const char * text, bool active, lv_obj_t ** out_lbl)
+                                  const char * text, bool active, lv_obj_t ** out_lbl,
+                                  lv_event_cb_t on_click, void * ud)
 {
     lv_obj_t * pill = shelf_ui_box(parent, x, y, w, h);
     lv_obj_set_style_bg_color(pill, lv_color_hex(active ? SHELF_COL_PRIMARY_CONTAINER
                                                         : SHELF_COL_SURFACE_LOW), 0);
     lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(pill, SHELF_RAD_PILL, 0);
-    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    if (on_click) {
+        lv_obj_add_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_set_ext_click_area(pill, 6);
+        lv_obj_add_style(pill, &g_shelf_styles.pressed_tonal, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(pill, on_click, LV_EVENT_SHORT_CLICKED, ud);
+    } else {
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     lv_obj_t * lbl = shelf_ui_label(pill, text, SHELF_FONT_CAPTION,
                                     active ? SHELF_COL_PRIMARY : SHELF_COL_ON_SURFACE_VARIANT);
@@ -191,6 +204,36 @@ static void update_fx_state(int id, bool animate)
         uint32_t acc = on ? SHELF_COL_PRIMARY : SHELF_COL_OUTLINE;
         lv_obj_set_style_bg_color(g_fx_slider[id], lv_color_hex(acc), LV_PART_INDICATOR);
         lv_obj_set_style_border_color(g_fx_slider[id], lv_color_hex(acc), LV_PART_KNOB);
+        shelf_ui_set_disabled(g_fx_slider[id], !on);
+    }
+    if (g_fx_val_pill[id]) {
+        shelf_ui_set_disabled(g_fx_val_pill[id], !on);
+    }
+    if (id == FX_CF) {
+        for (int i = 0; i < 5; i++) {
+            if (g_fx_angle_chips[i]) shelf_ui_set_disabled(g_fx_angle_chips[i], !on);
+        }
+    }
+    update_fx_value(id);
+}
+
+static void fx_val_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int id = (int) (intptr_t) lv_event_get_user_data(e);
+    if (id < 0 || id >= FX_COUNT || !fx_enabled(id)) return;
+    int neutral = (id == FX_WIDTH) ? 100 : 0;
+    g_syncing = true;
+    if (g_fx_slider[id]) lv_slider_set_value(g_fx_slider[id], neutral, LV_ANIM_OFF);
+    g_syncing = false;
+    switch (id) {
+    case FX_FADE:  g_cfg.fade_ms = 0; shelf_audioc_command("fade 0"); break;
+    case FX_CF:    g_cfg.crossfeed = 0.0f; shelf_audioc_command("crossfeed 0"); break;
+    case FX_WIDTH: g_cfg.width = 1.0f; shelf_audioc_command("width 1.00"); break;
+    case FX_HAAS:  g_cfg.haas_level = 0; shelf_audioc_command("haas 0"); break;
+    case FX_BASS:  g_cfg.bass_level = 0; shelf_audioc_command("bass 0"); break;
+    case FX_ANTI:  g_cfg.anti_level = 0; shelf_audioc_command("anti 0"); break;
+    default: break;
     }
     update_fx_value(id);
 }
@@ -341,7 +384,8 @@ static int build_fx_card(lv_obj_t * parent, int y, int id, const char * title,
                                       fx_slider_cb, (void *) (intptr_t) id);
 
     g_fx_val_pill[id] = make_value_pill(card, 348, 80, 74, 28, "", fx_enabled(id),
-                                        &g_fx_value[id]);
+                                        &g_fx_value[id], fx_val_reset_cb,
+                                        (void *) (intptr_t) id);
 
     /* Visible >=44px Crossfeed angle chips */
     if (id == FX_CF) {
@@ -549,7 +593,46 @@ static void peq_update_curve(void)
         lv_obj_set_pos(g_peq_sel_dot, dx, dy);
         lv_obj_set_style_bg_color(g_peq_sel_dot,
                                   lv_color_hex(g_cfg.peq_enabled ? SHELF_COL_PRIMARY
-                                                                 : SHELF_COL_ON_SURFACE_MUTED), 0);
+                                                                 : SHELF_COL_OUTLINE), 0);
+        shelf_ui_set_disabled(g_peq_sel_dot, !g_cfg.peq_enabled);
+    }
+}
+
+static void peq_sync_disabled_states(void)
+{
+    bool off = !g_cfg.peq_enabled;
+    shelf_ui_set_disabled(g_peq_freq_slider, off);
+    shelf_ui_set_disabled(g_peq_gain_slider, off);
+    shelf_ui_set_disabled(g_peq_q_slider, off);
+    shelf_ui_set_disabled(g_peq_preamp_slider, off);
+    shelf_ui_set_disabled(g_peq_freq_pill, off);
+    shelf_ui_set_disabled(g_peq_gain_pill, off);
+    shelf_ui_set_disabled(g_peq_q_pill, off);
+    shelf_ui_set_disabled(g_peq_preamp_pill, off);
+    for (int t = 0; t < 3; t++) {
+        shelf_ui_set_disabled(g_peq_type_chips[t], off);
+    }
+    if (g_peq_freq_pill) {
+        update_value_pill(g_peq_freq_pill, g_peq_freq_value,
+                          g_peq_freq_value ? lv_label_get_text(g_peq_freq_value) : "", !off);
+    }
+    if (g_peq_gain_pill) {
+        update_value_pill(g_peq_gain_pill, g_peq_gain_value,
+                          g_peq_gain_value ? lv_label_get_text(g_peq_gain_value) : "", !off);
+    }
+    if (g_peq_q_pill) {
+        update_value_pill(g_peq_q_pill, g_peq_q_value,
+                          g_peq_q_value ? lv_label_get_text(g_peq_q_value) : "", !off);
+    }
+    if (g_peq_preamp_pill) {
+        update_value_pill(g_peq_preamp_pill, g_peq_preamp_value,
+                          g_peq_preamp_value ? lv_label_get_text(g_peq_preamp_value) : "", !off);
+    }
+    for (int i = 0; i < SHELF_PEQ_BANDS; i++) {
+        if (g_peq_band_dots[i]) {
+            lv_obj_set_style_bg_color(g_peq_band_dots[i],
+                                      lv_color_hex(off ? SHELF_COL_OUTLINE : SHELF_COL_PRIMARY), 0);
+        }
     }
 }
 
@@ -558,11 +641,12 @@ static void peq_update_toggle(bool animate)
     shelf_ui_switch_set(&g_peq_switch, g_cfg.peq_enabled, animate);
     if (g_peq_toggle_sub) {
         lv_label_set_text(g_peq_toggle_sub,
-                          g_cfg.peq_enabled ? "10 段参数均衡 · 已启用" : "当前未启用 · 拖动参数自动开启");
+                          g_cfg.peq_enabled ? "10 段参数均衡 · 已启用" : "当前未启用 · 开启开关以调节");
         lv_obj_set_style_text_color(g_peq_toggle_sub,
                                     lv_color_hex(g_cfg.peq_enabled ? SHELF_COL_PRIMARY
                                                                    : SHELF_COL_ON_SURFACE_MUTED), 0);
     }
+    peq_sync_disabled_states();
     peq_update_curve();
 }
 
@@ -611,7 +695,7 @@ static void peq_update_band_ui(void)
         lv_label_set_text(g_peq_freq_value, buf);
     }
     if (g_peq_gain_slider)
-        lv_slider_set_value(g_peq_gain_slider, (int) lroundf(b->gain_db * 2.0f), LV_ANIM_OFF);
+        lv_slider_set_value(g_peq_gain_slider, (int) lroundf(b->gain_db * 10.0f), LV_ANIM_OFF);
     if (g_peq_gain_value) {
         snprintf(buf, sizeof(buf), "%+.1f dB", (double) b->gain_db);
         lv_label_set_text(g_peq_gain_value, buf);
@@ -664,12 +748,32 @@ static void peq_preamp_cb(lv_event_t * e)
 {
     (void) e;
     if (g_syncing || !g_peq_preamp_slider) return;
-    float db = (float) lv_slider_get_value(g_peq_preamp_slider) / 10.0f;
+    int raw = (int) lv_slider_get_value(g_peq_preamp_slider);
+    int v = (int) shelf_ui_slider_snap_zero(raw, 3);
+    if (v != raw) {
+        g_syncing = true;
+        lv_slider_set_value(g_peq_preamp_slider, v, LV_ANIM_OFF);
+        g_syncing = false;
+    }
+    float db = (float) v / 10.0f;
     g_cfg.peq_preamp_db = db;
     shelf_audioc_command("peq preamp %.2f", (double) db);
     char buf[24];
     snprintf(buf, sizeof(buf), "%+.1f dB", (double) db);
     if (g_peq_preamp_value) lv_label_set_text(g_peq_preamp_value, buf);
+    peq_update_curve();
+}
+
+static void peq_preamp_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!g_cfg.peq_enabled) return;
+    g_cfg.peq_preamp_db = 0.0f;
+    g_syncing = true;
+    if (g_peq_preamp_slider) lv_slider_set_value(g_peq_preamp_slider, 0, LV_ANIM_OFF);
+    g_syncing = false;
+    if (g_peq_preamp_value) lv_label_set_text(g_peq_preamp_value, "+0.0 dB");
+    shelf_audioc_command("peq preamp 0.00");
     peq_update_curve();
 }
 
@@ -685,6 +789,7 @@ static void peq_band_cb(lv_event_t * e)
 static void peq_type_chip_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (!g_cfg.peq_enabled) return;
     int type = (int) (intptr_t) lv_event_get_user_data(e);
     if (type < 0 || type > 2) return;
     g_cfg.peq[g_peq_sel].type = type;
@@ -701,11 +806,36 @@ static void peq_freq_cb(lv_event_t * e)
     peq_update_band_ui();
 }
 
+static void peq_freq_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!g_cfg.peq_enabled) return;
+    g_cfg.peq[g_peq_sel].freq_hz = shelf_eq_frequency_hz(g_peq_sel);
+    peq_send_band();
+    peq_update_band_ui();
+}
+
 static void peq_gain_cb(lv_event_t * e)
 {
     (void) e;
     if (g_syncing || !g_peq_gain_slider) return;
-    g_cfg.peq[g_peq_sel].gain_db = (float) lv_slider_get_value(g_peq_gain_slider) / 2.0f;
+    int raw = (int) lv_slider_get_value(g_peq_gain_slider);
+    int v = (int) shelf_ui_slider_snap_zero(raw, 3);
+    if (v != raw) {
+        g_syncing = true;
+        lv_slider_set_value(g_peq_gain_slider, v, LV_ANIM_OFF);
+        g_syncing = false;
+    }
+    g_cfg.peq[g_peq_sel].gain_db = (float) v / 10.0f;
+    peq_send_band();
+    peq_update_band_ui();
+}
+
+static void peq_gain_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!g_cfg.peq_enabled) return;
+    g_cfg.peq[g_peq_sel].gain_db = 0.0f;
     peq_send_band();
     peq_update_band_ui();
 }
@@ -715,6 +845,15 @@ static void peq_q_cb(lv_event_t * e)
     (void) e;
     if (g_syncing || !g_peq_q_slider) return;
     g_cfg.peq[g_peq_sel].q = (float) lv_slider_get_value(g_peq_q_slider) / 100.0f;
+    peq_send_band();
+    peq_update_band_ui();
+}
+
+static void peq_q_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    if (!g_cfg.peq_enabled) return;
+    g_cfg.peq[g_peq_sel].q = 0.70f;
     peq_send_band();
     peq_update_band_ui();
 }
@@ -818,12 +957,16 @@ static void build_peq_curve_card(lv_obj_t * parent, int y)
 static void build_peq_slider_row(lv_obj_t * card, int y, const char * title,
                                  shelf_slider_kind_t kind, int min, int max, int val,
                                  const char * val_txt, lv_event_cb_t cb,
-                                 lv_obj_t ** out_slider, lv_obj_t ** out_val)
+                                 lv_event_cb_t reset_cb,
+                                 lv_obj_t ** out_slider, lv_obj_t ** out_pill,
+                                 lv_obj_t ** out_val)
 {
     lv_obj_t * tl = shelf_ui_label(card, title, SHELF_FONT_BODY, SHELF_COL_ON_SURFACE);
     lv_obj_set_pos(tl, 18, y);
 
-    make_value_pill(card, 326, y - 4, 96, 26, val_txt, true, out_val);
+    lv_obj_t * pill = make_value_pill(card, 326, y - 4, 96, 26, val_txt, g_cfg.peq_enabled,
+                                      out_val, reset_cb, NULL);
+    if (out_pill) *out_pill = pill;
 
     *out_slider = shelf_ui_slider(card, 18, y + 26, SHELF_CONTENT_W - 36, 32,
                                   kind, min, max, val, SHELF_COL_PRIMARY, cb, NULL);
@@ -914,24 +1057,28 @@ void shelf_fx_ui_build_peq(lv_obj_t * parent)
     else snprintf(buf, sizeof(buf), "%d Hz", b0->freq_hz);
     build_peq_slider_row(card, 112, "频率", SHELF_SLIDER_PRECISION,
                          0, 1000, freq_to_slider(b0->freq_hz), buf,
-                         peq_freq_cb, &g_peq_freq_slider, &g_peq_freq_value);
+                         peq_freq_cb, peq_freq_reset_cb,
+                         &g_peq_freq_slider, &g_peq_freq_pill, &g_peq_freq_value);
 
     snprintf(buf, sizeof(buf), "%+.1f dB", (double) b0->gain_db);
     build_peq_slider_row(card, 178, "增益", SHELF_SLIDER_BIPOLAR,
-                         -24, 24, (int) lroundf(b0->gain_db * 2.0f), buf,
-                         peq_gain_cb, &g_peq_gain_slider, &g_peq_gain_value);
+                         -120, 120, (int) lroundf(b0->gain_db * 10.0f), buf,
+                         peq_gain_cb, peq_gain_reset_cb,
+                         &g_peq_gain_slider, &g_peq_gain_pill, &g_peq_gain_value);
 
     snprintf(buf, sizeof(buf), "Q %.2f", (double) b0->q);
     build_peq_slider_row(card, 244, "Q 值", SHELF_SLIDER_PRECISION,
                          20, 600, (int) lroundf(b0->q * 100.0f), buf,
-                         peq_q_cb, &g_peq_q_slider, &g_peq_q_value);
+                         peq_q_cb, peq_q_reset_cb,
+                         &g_peq_q_slider, &g_peq_q_pill, &g_peq_q_value);
 
     /* 5. Preamp Card */
     snprintf(buf, sizeof(buf), "%+.1f dB", (double) g_cfg.peq_preamp_db);
     lv_obj_t * pre = shelf_ui_card_create(parent, SHELF_MARGIN_X, 626, SHELF_CONTENT_W, 84);
     build_peq_slider_row(pre, 16, "前级增益 Preamp", SHELF_SLIDER_BIPOLAR,
                          -120, 120, (int) lroundf(g_cfg.peq_preamp_db * 10.0f), buf,
-                         peq_preamp_cb, &g_peq_preamp_slider, &g_peq_preamp_value);
+                         peq_preamp_cb, peq_preamp_reset_cb,
+                         &g_peq_preamp_slider, &g_peq_preamp_pill, &g_peq_preamp_value);
 
     /* 6. Reset Button */
     shelf_ui_button(parent, 140, 724, 200, SHELF_TOUCH_MIN,
@@ -960,7 +1107,7 @@ static void mseb_update_toggle(bool animate)
     shelf_ui_switch_set(&g_mseb_switch, g_cfg.mseb_enabled, animate);
     if (g_mseb_toggle_sub) {
         lv_label_set_text(g_mseb_toggle_sub,
-                          g_cfg.mseb_enabled ? "10 项音色引擎 · 已启用" : "当前未启用 · 拖动滑块自动开启");
+                          g_cfg.mseb_enabled ? "10 项音色引擎 · 已启用" : "当前未启用 · 开启开关以调节");
         lv_obj_set_style_text_color(g_mseb_toggle_sub,
                                     lv_color_hex(g_cfg.mseb_enabled ? SHELF_COL_PRIMARY
                                                                     : SHELF_COL_ON_SURFACE_MUTED), 0);
@@ -970,6 +1117,10 @@ static void mseb_update_toggle(bool animate)
         if (g_mseb_sliders[i]) {
             lv_obj_set_style_bg_color(g_mseb_sliders[i], lv_color_hex(acc), LV_PART_INDICATOR);
             lv_obj_set_style_border_color(g_mseb_sliders[i], lv_color_hex(acc), LV_PART_KNOB);
+            shelf_ui_set_disabled(g_mseb_sliders[i], !g_cfg.mseb_enabled);
+        }
+        if (g_mseb_val_pills[i]) {
+            shelf_ui_set_disabled(g_mseb_val_pills[i], !g_cfg.mseb_enabled);
         }
         mseb_update_row_val(i);
     }
@@ -1009,10 +1160,30 @@ static void mseb_slider_cb(lv_event_t * e)
     if (g_syncing) return;
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
     if (idx < 0 || idx >= SHELF_MSEB_CONTROLS || !g_mseb_sliders[idx]) return;
-    int v = (int) lv_slider_get_value(g_mseb_sliders[idx]);
+    int raw = (int) lv_slider_get_value(g_mseb_sliders[idx]);
+    int v = (int) shelf_ui_slider_snap_zero(raw, 3);
+    if (v != raw) {
+        g_syncing = true;
+        lv_slider_set_value(g_mseb_sliders[idx], v, LV_ANIM_OFF);
+        g_syncing = false;
+    }
     g_cfg.mseb[idx] = v;
     shelf_audioc_command("mseb %d %d", idx, v);
     mseb_ensure_active();
+    mseb_update_row_val(idx);
+}
+
+static void mseb_val_reset_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int idx = (int) (intptr_t) lv_event_get_user_data(e);
+    if (idx < 0 || idx >= SHELF_MSEB_CONTROLS || !g_cfg.mseb_enabled) return;
+    if (g_cfg.mseb[idx] == 0) return;
+    g_cfg.mseb[idx] = 0;
+    g_syncing = true;
+    if (g_mseb_sliders[idx]) lv_slider_set_value(g_mseb_sliders[idx], 0, LV_ANIM_OFF);
+    g_syncing = false;
+    shelf_audioc_command("mseb %d 0", idx);
     mseb_update_row_val(idx);
 }
 
@@ -1049,7 +1220,8 @@ static int build_mseb_group(lv_obj_t * parent, int y, const char * heading,
         lv_obj_set_pos(nl, 18, ry + 11);
 
         g_mseb_val_pills[idx] = make_value_pill(card, SHELF_CONTENT_W - 76, ry + 8, 58, 24,
-                                                "0", false, &g_mseb_values[idx]);
+                                                "0", false, &g_mseb_values[idx],
+                                                mseb_val_reset_cb, (void *) (intptr_t) idx);
 
         /* Acoustic pole labels + center zero tick + bipolar slider */
         lv_obj_t * lp = shelf_ui_label(card, mseb_left_poles[idx], SHELF_FONT_CAPTION,
@@ -1145,12 +1317,16 @@ void shelf_fx_ui_reset(void)
     g_peq_band_title = NULL;
     memset(g_peq_type_chips, 0, sizeof(g_peq_type_chips));
     g_peq_freq_slider = NULL;
+    g_peq_freq_pill = NULL;
     g_peq_freq_value = NULL;
     g_peq_gain_slider = NULL;
+    g_peq_gain_pill = NULL;
     g_peq_gain_value = NULL;
     g_peq_q_slider = NULL;
+    g_peq_q_pill = NULL;
     g_peq_q_value = NULL;
     g_peq_preamp_slider = NULL;
+    g_peq_preamp_pill = NULL;
     g_peq_preamp_value = NULL;
 
     memset(&g_mseb_switch, 0, sizeof(g_mseb_switch));

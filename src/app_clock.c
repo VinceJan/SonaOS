@@ -17,6 +17,10 @@
 #define SW_MAX_LAPS   30
 #define TMR_PRESETS   6
 
+extern void shelf_ui_show_toast(const char * msg);
+extern void shelf_ui_register_back_handler(bool (*fn)(void));
+void shelf_clock_bg_tick(void);
+
 static const char * const k_tab_names[4] = { "时钟", "闹钟", "秒表", "计时" };
 
 static const char * const k_tmr_preset_labels[TMR_PRESETS] = {
@@ -57,6 +61,7 @@ static lv_obj_t * g_alarm_sub_lbl[SHELF_CLOCK_MAX_ALARMS];
 static lv_obj_t * g_modal;
 static lv_obj_t * g_alarm_hour_roller;
 static lv_obj_t * g_alarm_min_roller;
+static int g_pending_del_alarm = -1;
 
 /* Stopwatch state & widgets */
 static lv_obj_t * g_sw_time;
@@ -293,6 +298,7 @@ static void alarm_close_modal(void)
     }
     g_alarm_hour_roller = NULL;
     g_alarm_min_roller = NULL;
+    g_pending_del_alarm = -1;
 }
 
 static void alarm_modal_cancel_cb(lv_event_t * e)
@@ -411,12 +417,33 @@ static void alarm_row_toggle_cb(lv_event_t * e)
     }
 }
 
+static void alarm_del_confirm_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    int idx = g_pending_del_alarm;
+    alarm_close_modal();
+    if (idx >= 0) {
+        shelf_clock_alarm_remove(idx);
+        show_tab(TAB_ALARM);
+    }
+}
+
 static void alarm_row_del_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    if (!g_parent) return;
     int idx = (int) (intptr_t) lv_event_get_user_data(e);
-    shelf_clock_alarm_remove(idx);
-    show_tab(TAB_ALARM);
+    const shelf_alarm_t * a = shelf_clock_alarm_get(idx);
+    if (!a) return;
+    alarm_close_modal();
+    g_pending_del_alarm = idx;
+    char body[96];
+    snprintf(body, sizeof(body), "确定要删除 %02d:%02d 的每日闹钟吗？", a->hour, a->minute);
+    g_modal = shelf_ui_confirm_dialog(g_parent, "删除闹钟？", body,
+                                      "删除", true,
+                                      alarm_del_confirm_cb,
+                                      alarm_modal_cancel_cb,
+                                      NULL);
 }
 
 static void build_alarm_tab(void)
@@ -700,10 +727,20 @@ static void tmr_tick_update(void)
         snprintf(body, sizeof(body), "%llu 分钟倒计时已结束",
                  (unsigned long long) (g_tmr_duration_ms / 60000ull));
         shelf_notify_post("clock", "timer_done", "计时器", body, 1);
+        shelf_ui_show_toast(body);
     } else {
         g_tmr_remaining_ms = g_tmr_end_ms - now;
     }
-    tmr_refresh_ui();
+    if (g_parent && g_tab == TAB_TIMER && g_tmr_time) {
+        tmr_refresh_ui();
+    }
+}
+
+/* Called periodically by shelf_ui.c even when the Clock app is closed, so
+ * running countdown timers complete reliably in the background. */
+void shelf_clock_bg_tick(void)
+{
+    tmr_tick_update();
 }
 
 static void tmr_preset_cb(lv_event_t * e)
@@ -807,6 +844,7 @@ static void build_timer_tab(void)
                                           SHELF_BTN_FILLED, NULL, "开始", tmr_main_cb, NULL);
     g_tmr_main_lbl = lv_obj_get_child(main_btn, 0);
 
+    tmr_tick_update();
     tmr_refresh_ui();
 }
 
@@ -878,6 +916,15 @@ static void timer_cb(lv_timer_t * timer)
     tmr_tick_update();
 }
 
+static bool clock_back_handler(void)
+{
+    if (g_modal) {
+        alarm_close_modal();
+        return true;
+    }
+    return false;
+}
+
 static void app_create(lv_obj_t * parent, const shelf_app_t * app)
 {
     (void) app;
@@ -885,9 +932,11 @@ static void app_create(lv_obj_t * parent, const shelf_app_t * app)
     g_modal = NULL;
     g_alarm_hour_roller = NULL;
     g_alarm_min_roller = NULL;
+    g_pending_del_alarm = -1;
     g_tab = TAB_CLOCK;
     clear_tab_ptrs();
     shelf_clock_init();
+    shelf_ui_register_back_handler(clock_back_handler);
 
     shelf_ui_apply_page(parent, false);
     shelf_ui_header_large(parent, "时钟", NULL, NULL, NULL, NULL, NULL);
@@ -909,6 +958,7 @@ static void app_tick(void)
 
 static void app_destroy(void)
 {
+    shelf_ui_register_back_handler(NULL);
     alarm_close_modal();
     if (g_timer) {
         lv_timer_delete(g_timer);
