@@ -1,0 +1,33 @@
+name: Feature Request
+description: Propose a new feature, audio capability, or UX refinement for SonaOS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the listener workflow or hardware pain point you are trying to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how the feature should look, behave, or interact with existing screens and physical keys.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 64 MB RAM & 480×800 RGB565 Fit
+      description: Briefly note any memory, battery, touch-target (`>= 48×48`), or RGB565 considerations (e.g. widget pooling, zero idle redraws, blind physical key ergonomics).
+      placeholder: "Uses fixed widget pool, no persistent background timers, compatible with HOLD lock..."
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any alternative designs or existing settings/apps that partially cover this.
